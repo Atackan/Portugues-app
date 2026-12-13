@@ -1,0 +1,417 @@
+/* Treino: UI. Screens: setup, início, ajustes, cartão (erros / vocab), fim. Logic in logic.js, storage in sync.js. */
+(function () {
+  "use strict";
+  var L = window.Logic, S = window.Sync;
+  var main = document.getElementById("app");
+  var params = new URLSearchParams(location.search);
+
+  var st = {
+    screen: "", cards: { erros: [], vocab: [] }, decks: { erros: null, vocab: null }, pend: 0,
+    session: null, flipped: false, end: null, busy: false, syncMsg: "", syncErr: false, saving: Promise.resolve(),
+    replay: null
+  };
+  window.__treino = st;                 // read-only view for debugging and tests (does nothing by itself)
+
+  /* ---------- helpers ---------- */
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function rich(s) { return esc(s).replace(/\*([^*\n]+)\*/g, "<em>$1</em>"); }   // *x* in the notes → italics
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+  var WORDS = ["zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "onze", "doze",
+    "treze", "catorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove", "vinte"];
+  function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+  function words(n) { return n < WORDS.length ? WORDS[n] : String(n); }
+  function stampHuman(q) { return q ? q.slice(8, 10) + "/" + q.slice(5, 7) + " " + q.slice(11, 16) : ""; }
+  function deckName(d) { return d === "erros" ? "Erros" : "Vocabulário"; }
+  function opts(deck) {
+    var a = S.ajustes();
+    return deck === "erros" ? { n: a.nErros, today: L.localToday() }
+      : { n: a.nVocab, novas: a.novas, antigas: a.antigas, today: L.localToday() };
+  }
+  function render(html, cls) {
+    main.className = "app" + (cls ? " " + cls : "");
+    main.innerHTML = html;
+    window.scrollTo(0, 0);
+  }
+
+  // mark the words of the reference that were not in what you said (only when most words stayed the same)
+  function diffMark(said, ref) {
+    function norm(w) { return w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""); }
+    var have = new Set(said.split(/\s+/).map(norm));
+    var toks = ref.split(/(\s+)/), flags = [], words = 0, fresh = 0;
+    toks.forEach(function (t, i) {
+      var w = norm(t);
+      flags[i] = !/^\s*$/.test(t) && w !== "" && !have.has(w);
+      if (w) { words++; if (flags[i]) fresh++; }
+    });
+    if (!fresh || fresh / words > 0.6) return esc(ref);
+    var out = "", open = false;
+    toks.forEach(function (t, i) {
+      var space = /^\s+$/.test(t);
+      if (flags[i] && !open) { out += "<mark>"; open = true; }
+      if (!flags[i] && !space && open) { out += "</mark>"; open = false; }
+      if (space && open && !flags[i + 1]) { out += "</mark>"; open = false; }
+      out += esc(t);
+    });
+    return out + (open ? "</mark>" : "");
+  }
+
+  /* ---------- state ---------- */
+  function refresh() {
+    return Promise.all([S.decks(), S.eventos()]).then(function (r) {
+      st.decks = r[0];
+      var rp = L.replay(r[0], r[1]);
+      st.cards.erros = rp.erros;
+      st.cards.vocab = rp.vocab;
+      st.replay = { applied: rp.applied, skipped: rp.skipped, included: rp.included };
+      st.pend = r[1].filter(function (e) { return !e.enviado; }).length;
+    });
+  }
+  function counts() {
+    return {
+      erros: L.buildErros(st.cards.erros, opts("erros")),
+      vocab: L.buildVocab(st.cards.vocab, opts("vocab"))
+    };
+  }
+
+  /* ---------- sync ---------- */
+  function upload() {
+    return S.enviar().then(function (r) {
+      return S.pendentes().then(function (p) { st.pend = p.length; return r; });
+    });
+  }
+  function syncAll(quiet) {             // upload first, then download the decks
+    if (st.busy) return Promise.resolve();
+    st.busy = true;
+    if (!quiet) { st.syncMsg = "Atualizando…"; st.syncErr = false; if (st.screen === "home") renderHome(); }
+    return upload().then(function () { return S.baixar(); }).then(function () {
+      st.syncMsg = ""; st.syncErr = false;
+    }, function (e) {
+      st.syncMsg = e && e.message ? e.message : "Falha na sincronização.";
+      st.syncErr = true;
+    }).then(refresh).then(function () {
+      st.busy = false;
+      if (st.screen === "home") renderHome();
+    });
+  }
+  function sendNow() {
+    if (st.busy) return Promise.resolve();
+    st.busy = true;
+    return upload().then(function () { st.syncMsg = ""; st.syncErr = false; }, function (e) {
+      st.syncMsg = e.message; st.syncErr = true;
+    }).then(function () {
+      st.busy = false;
+      if (st.screen === "home") renderHome();
+      if (st.screen === "end") renderEnd();
+    });
+  }
+
+  /* ---------- screens ---------- */
+  function renderSetup(msg, kind) {
+    st.screen = "setup";
+    var c = S.conta() || {};
+    render(
+      '<div class="bar">' + (S.conta() ? '<button class="quiet" data-act="home">Voltar</button>' : "<span></span>") + "</div>" +
+      '<div class="hello" style="margin-top:20px"><div class="eyebrow">Conta do GitHub</div><h1>Onde ficam<br>os cartões?</h1></div>' +
+      '<form class="form" id="setup" autocomplete="off">' +
+      '<div class="field"><label for="owner">Usuário do GitHub</label><input id="owner" name="owner" autocapitalize="none" autocorrect="off" spellcheck="false" value="' + esc(c.owner || "") + '"></div>' +
+      '<div class="field"><label for="repo">Repositório</label><input id="repo" name="repo" autocapitalize="none" autocorrect="off" spellcheck="false" value="' + esc(c.repo || "portugues-dados") + '"></div>' +
+      '<div class="field"><label for="token">Token</label><input id="token" name="token" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="' + (c.token ? "(guardado; deixe vazio para manter)" : "github_pat_…") + '"></div>' +
+      '<button class="primary" type="submit"' + (st.busy ? " disabled" : "") + ">" + (st.busy ? "Testando…" : "Testar e baixar") + "</button>" +
+      "</form>" +
+      '<p class="msg' + (kind ? " " + kind : "") + '" id="msg">' + esc(msg || "") + "</p>" +
+      '<div class="help">' +
+      "<span>1. No GitHub: Settings → Developer settings → <b>Fine-grained token</b>, só para o repositório dos dados.</span>" +
+      "<span>2. Permissão: <b>Contents → Read and write</b>. Nada mais.</span>" +
+      "<span>3. O token fica só neste iPhone; o app fala direto com o GitHub.</span>" +
+      "</div>"
+    );
+  }
+
+  function renderHome() {
+    st.screen = "home";
+    var h = new Date().getHours();
+    var hi = h < 12 ? "Bom dia!" : (h < 18 ? "Boa tarde!" : "Boa noite!");
+    var have = st.decks.erros && st.decks.vocab, k = have ? counts() : null;
+    function deckBtn(d) {
+      var meta, empty;
+      if (!have) { meta = "Baralho ainda não baixado"; empty = true; }
+      else if (d === "erros") {
+        empty = !k.erros.queue.length;
+        meta = empty ? "Nenhum cartão para hoje 🎉" + (k.erros.next ? " Próximo: " + L.ddmm(k.erros.next) : "")
+          : "<b>" + k.erros.queue.length + "</b> para hoje";
+      } else {
+        empty = !k.vocab.queue.length;
+        meta = empty ? "Nenhum cartão para hoje 🎉" + (k.vocab.next ? " Próxima revisão: " + L.ddmm(k.vocab.next) : "")
+          : "<b>" + k.vocab.reviews + "</b> revisões + <b>" + k.vocab.novos + "</b> novos";
+      }
+      return '<button class="deck" data-act="start" data-deck="' + d + '"' + (empty ? " disabled" : "") + ">" +
+        '<div class="name">' + deckName(d) + '</div><div class="meta">' + meta + "</div>" +
+        '<span class="go" aria-hidden="true">&rsaquo;</span></button>';
+    }
+    var last = S.ultimaSync();
+    var pend = st.pend === 0 ? "Nenhuma resposta por enviar" : plural(st.pend, "resposta por enviar", "respostas por enviar");
+    var line = pend + " · " + (last ? 'última sincronização <span class="nowrap">' + stampHuman(last) + "</span>" : "ainda sem sincronização");
+    render(
+      '<div class="hello"><div class="eyebrow">Treino de hoje</div><h1>' + hi + "<br>Uns minutinhos?</h1></div>" +
+      '<nav class="decks">' + deckBtn("erros") + deckBtn("vocab") + "</nav>" +
+      '<p class="sync"><span class="dot' + (st.pend ? " wait" : "") + '"></span><span>' + line +
+      (st.syncMsg ? '<br><span class="' + (st.syncErr ? "err" : "") + '">' + esc(st.syncMsg) + "</span>" : "") + "</span></p>" +
+      '<div class="actions">' +
+      '<button class="link" data-act="sync"' + (st.busy ? " disabled" : "") + ">Atualizar</button>" +
+      (st.pend ? '<button class="link soft" data-act="send"' + (st.busy ? " disabled" : "") + ">Enviar agora</button>" : "") +
+      "</div>" +
+      '<div class="spacer"></div>' +
+      '<button class="settings" data-act="settings">&#9881;&#xFE0E; Ajustes</button>'
+    );
+  }
+
+  function renderSettings(msg) {
+    st.screen = "settings";
+    var a = S.ajustes(), c = S.conta() || {};
+    function num(id, label, v) {
+      return '<div class="field"><label for="' + id + '">' + label + '</label><input id="' + id + '" name="' + id +
+        '" type="number" inputmode="numeric" min="0" max="200" value="' + v + '"></div>';
+    }
+    render(
+      '<div class="bar"><button class="quiet" data-act="home">Voltar</button><span class="quiet right">Ajustes</span></div>' +
+      '<form class="form" id="ajustes" style="margin-top:20px">' +
+      '<div class="eyebrow">Erros</div>' +
+      num("nErros", "Cartões por sessão", a.nErros) +
+      '<div class="eyebrow" style="margin-top:8px">Vocabulário</div>' +
+      num("nVocab", "Revisões por sessão", a.nVocab) +
+      '<div class="grid2">' + num("novas", "Novos das aulas", a.novas) + num("antigas", "Novos da lista antiga", a.antigas) + "</div>" +
+      '<button class="primary" type="submit">Salvar</button>' +
+      "</form>" +
+      '<p class="msg ok">' + esc(msg || "") + "</p>" +
+      '<div class="spacer"></div>' +
+      '<div class="stack footer-gap">' +
+      '<button class="secondary" data-act="setup">Conta do GitHub' + (c.owner ? " · " + esc(c.owner) + "/" + esc(c.repo) : "") + "</button>" +
+      '<button class="secondary" data-act="send">Enviar agora' + (st.pend ? " (" + st.pend + ")" : "") + "</button>" +
+      "</div>"
+    );
+  }
+
+  function renderCard() {
+    st.screen = "card";
+    var s = st.session, v = s.current(), pos = s.position(), d = s.deck, c = v.card;
+    var answered = s.i, pct = Math.round(100 * answered / Math.max(1, s.queue.length));
+    var head = '<header><div class="bar"><button class="quiet" data-act="stop">Parar</button>' +
+      '<span class="count">' + pos.n + " / " + pos.total + "</span>" +
+      '<span class="quiet right">' + deckName(d) + "</span></div>" +
+      '<div class="progress"><span style="width:' + pct + '%"></span></div></header>';
+    var body, foot;
+    if (d === "erros") {
+      var natural = v.tipo !== "corrigir";
+      body = '<div class="kind">' + (natural ? "🗣️ Diga de forma natural" : "✏️ Corrija como um brasileiro diria") + "</div>" +
+        '<div class="tags"><span class="tag">' + esc(v.padrao) + '</span><span class="tag plain">' + esc(v.origem) + "</span>" +
+        (v.again ? '<span class="tag plain">de novo</span>' : "") + "</div>" +
+        (natural && c.dica ? '<p class="topic">“' + rich(c.dica) + "”</p>" : "") +
+        '<div class="label">Você disse</div>';
+      if (!st.flipped) {
+        body += '<p class="said">“' + esc(v.frente) + "”</p>";
+      } else {
+        // a correction: strike through what you said and mark the changed words; a natural rewrite: plain
+        body += '<p class="said muted' + (natural ? " plain" : "") + '">' + esc(v.frente) + "</p>" +
+          '<div class="label">✅ Referência</div><p class="ref">' + (natural ? esc(c.verso) : diffMark(c.frente, c.verso)) + "</p>" +
+          (!natural && c.dica ? '<p class="hint">💡 ' + rich(c.dica) + "</p>" : "");
+      }
+    } else {
+      body = '<div class="kind">' + esc(v.kind) + "</div>" +
+        '<div class="tags">' + (v.tag ? '<span class="tag">' + esc(v.tag.replace(/^\S+\s/, "")) + "</span>" : "") +
+        '<span class="tag plain">' + esc(v.origem) + "</span></div>";
+      if (v.tipo === "lacuna") {
+        if (!st.flipped) {
+          body += '<p class="sentence">' + esc(v.text) + "</p>";
+        } else {
+          if (v.kind.indexOf("🎬") === 0) body += '<p class="scene">🎬 ' + esc(v.text) + "</p>";   // keep the situation in view
+          body += '<p class="sentence">' + v.answer.map(function (p) {
+            return p.m ? "<mark>" + esc(p.t) + "</mark>" : esc(p.t);
+          }).join("") + "</p>" +
+            '<p class="item">📌 <b>' + esc(c.item) + "</b> — " + rich((c.en || [])[0] || "") + "</p>";
+        }
+        if (c.dica) body += '<p class="hint">💡 ' + rich(c.dica) + "</p>";
+      } else {
+        body += '<p class="sentence word">' + esc(v.text) + "</p>";
+        if (st.flipped) {
+          var en = c.en || [];
+          body += '<div class="lines"><div class="en">✅ ' + rich(en[0] || "") + "</div>" +
+            en.slice(1).map(function (x) { return "<div>" + rich(x) + "</div>"; }).join("") + "</div>";
+        }
+      }
+    }
+    if (!st.flipped) {
+      foot = '<footer><button class="primary" data-act="flip">Mostrar resposta</button></footer>';
+    } else {
+      foot = '<footer><p class="ask">Como foi?</p><div class="rate">' +
+        '<button data-act="rate" data-r="1"><span class="n">1</span><span class="w">errei</span></button>' +
+        '<button class="mid" data-act="rate" data-r="2"><span class="n">2</span><span class="w">quase</span></button>' +
+        '<button class="good" data-act="rate" data-r="3"><span class="n">3</span><span class="w">acertei</span></button></div>' +
+        (d === "vocab" ? '<div class="extra"><button class="accent" data-act="rate" data-r="k">Já sei</button>' +
+          '<button data-act="rate" data-r="d">Tirar da lista</button></div>' : "") +
+        "</footer>";
+    }
+    render(head + '<section class="stage"><article class="card">' + body + "</article>" +
+      (!st.flipped ? '<p class="whisper">Responda em voz alta e depois confira.</p>' : "") +
+      "</section>" + foot, "session");
+  }
+
+  function renderEnd() {
+    st.screen = "end";
+    var e = st.end, t = e.tally, n = t[1] + t[2] + t[3];
+    var title = n ? "Boa! " + cap(words(n)) + (n === 1 ? " cartão feito." : " cartões feitos.") : "Sessão encerrada.";
+    var other = e.deck === "erros" ? "vocab" : "erros";
+    var otherHas = st.decks.erros && st.decks.vocab && counts()[other].queue.length > 0;
+    var extra = "";
+    if (e.deck === "erros") {
+      extra = '<div class="weak"><div class="label" style="margin-top:0">Padrões mais fracos agora</div><div class="row">' +
+        (e.weak || []).map(function (w) {
+          return '<span class="p">' + esc(w[0] || "geral") + "<small>" + Math.round(100 * w[1]) + "%</small></span>";
+        }).join("") + "</div></div>";
+    } else {
+      extra = '<p class="left">Ainda <b>' + e.left + "</b> " + (e.left === 1 ? "item novo" : "itens novos") + " no baralho.</p>";
+    }
+    var sent;
+    if (e.upload === "enviando") sent = '<p class="sent wait"><span class="ok">…</span>Enviando respostas…</p>';
+    else if (e.upload === "ok" && !st.pend) sent = '<p class="sent"><span class="ok">✓</span>Respostas enviadas</p>';
+    else sent = '<div class="sent wait"><span class="ok">!</span><div>' +
+      plural(st.pend, "resposta guardada", "respostas guardadas") + " neste iPhone" +
+      (e.erro ? '<span class="why">' + esc(e.erro) + " Vão na próxima sincronização.</span>" : "") +
+      '<button class="link" data-act="send"' + (st.busy ? " disabled" : "") + ">Enviar agora</button></div></div>";
+    render(
+      '<div class="bar"><span></span><button class="quiet right" data-act="home">Fechar</button></div>' +
+      '<section class="end"><div class="eyebrow">Fim da sessão · ' + deckName(e.deck) + "</div><h1>" + title + "</h1>" +
+      '<div class="score"><div class="first"><div class="big">' + t[3] + '</div><div class="small">acertei</div></div>' +
+      '<div><div class="big">' + t[2] + '</div><div class="small">quase</div></div>' +
+      '<div><div class="big">' + t[1] + '</div><div class="small">errei</div></div></div>' +
+      extra + sent + "</section>" +
+      '<footer class="stack">' +
+      (otherHas ? '<button class="primary" data-act="start" data-deck="' + other + '">Continuar com ' + deckName(other) + "</button>" : "") +
+      '<button class="secondary" data-act="home">Voltar ao início</button></footer>'
+    );
+  }
+
+  /* ---------- actions ---------- */
+  function start(deck) {
+    if (!st.decks.erros || !st.decks.vocab) return;
+    var s = new L.Session(deck, st.cards[deck], opts(deck));
+    if (s.done()) { renderHome(); return; }
+    st.session = s; st.flipped = false;
+    renderCard();
+  }
+  function rate(r) {
+    var s = st.session;
+    if (!s || !st.flipped) return;
+    var ev = s.answer(r, L.localNow());
+    if (!ev) return;
+    // each answer is its own link: one failed IndexedDB write must not block the later ones
+    st.saving = st.saving.catch(function () {}).then(function () {
+      return S.addEvento(ev).catch(function () { return S.addEvento(ev); });  // one retry
+    }).catch(function (e) {
+      alert("⚠ Não consegui guardar uma resposta neste aparelho (" + (e && e.message || e) +
+        "). As próximas respostas continuam a ser guardadas.");
+    });
+    st.pend++;
+    st.flipped = false;
+    if (s.done()) finish(); else renderCard();
+  }
+  function finish() {
+    var s = st.session;
+    st.session = null;
+    if (!s.events.length) { renderHome(); return; }
+    st.end = { deck: s.deck, tally: s.tally(), upload: "enviando", erro: "",
+      weak: L.weakest(st.cards.erros, 3), left: L.freshLeft(st.cards.vocab) };
+    renderEnd();
+    st.saving.then(refresh).then(function () {
+      st.end.weak = L.weakest(st.cards.erros, 3);
+      st.end.left = L.freshLeft(st.cards.vocab);
+      renderEnd();
+      st.busy = true;
+      return upload().then(function () { st.end.upload = "ok"; }, function (e) {
+        st.end.upload = "falhou"; st.end.erro = e.message;
+      });
+    }).then(function () {
+      st.busy = false;
+      if (st.screen === "end") renderEnd();
+    });
+  }
+  function saveSetup(form) {
+    var old = S.conta() || {};
+    var c = {
+      owner: form.owner.value.trim(), repo: form.repo.value.trim() || "portugues-dados",
+      token: form.token.value.trim() || old.token || ""
+    };
+    if (!c.owner || !c.token) { renderSetup("Preencha usuário e token.", "err"); return; }
+    st.busy = true;
+    renderSetup("Baixando os baralhos…");
+    S.baixar(c).then(function (r) {
+      S.setConta(c);
+      st.busy = false; st.syncMsg = ""; st.syncErr = false;
+      return refresh().then(function () {
+        renderHome();
+        return upload().catch(function () {});
+      }).then(function () { if (st.screen === "home") renderHome(); });
+    }, function (e) {
+      st.busy = false;
+      renderSetup(e.message || "Falhou.", "err");
+    });
+  }
+  function saveSettings(form) {
+    function v(id, dflt) {
+      var x = parseInt(form[id].value, 10);
+      return isNaN(x) ? dflt : Math.max(0, Math.min(200, x));
+    }
+    var d = S.AJUSTES;
+    S.setAjustes({ nErros: v("nErros", d.nErros), nVocab: v("nVocab", d.nVocab), novas: v("novas", d.novas), antigas: v("antigas", d.antigas) });
+    renderSettings("Salvo.");
+  }
+
+  main.addEventListener("click", function (ev) {
+    var b = ev.target.closest("[data-act]");
+    if (!b || b.disabled) return;
+    var act = b.getAttribute("data-act");
+    if (act === "start") start(b.getAttribute("data-deck"));
+    else if (act === "flip") { st.flipped = true; renderCard(); }
+    else if (act === "rate") rate(b.getAttribute("data-r"));
+    else if (act === "stop") finish();
+    else if (act === "home") { st.end = null; renderHome(); }
+    else if (act === "sync") syncAll(false);
+    else if (act === "send") { st.syncMsg = ""; sendNow().then(function () { if (st.screen === "settings") renderSettings(); }); }
+    else if (act === "settings") renderSettings();
+    else if (act === "setup") renderSetup();
+  });
+  main.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    if (ev.target.id === "setup") saveSetup(ev.target);
+    else if (ev.target.id === "ajustes") saveSettings(ev.target);
+  });
+  document.addEventListener("keydown", function (ev) {   // keyboard, for a laptop browser
+    if (st.screen !== "card" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    var k = ev.key.toLowerCase();
+    if (!st.flipped && (k === " " || k === "enter")) { ev.preventDefault(); st.flipped = true; renderCard(); }
+    else if (st.flipped && (k === "1" || k === "2" || k === "3" || (st.session.deck === "vocab" && (k === "k" || k === "d")))) rate(k);
+    else if (k === "q" || k === "escape") finish();
+  });
+  document.addEventListener("visibilitychange", function () {  // back in the app: send what is waiting
+    if (document.visibilityState === "visible" && S.conta() && !st.session && !st.busy && st.pend) {
+      sendNow();
+    }
+  });
+
+  /* ---------- boot ---------- */
+  S.apiFromUrl(location.search);
+  if ("serviceWorker" in navigator && !params.has("nosw")) {
+    navigator.serviceWorker.register("./sw.js").catch(function () {});
+  }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
+  refresh().then(function () {
+    if (!S.conta()) { renderSetup(); return; }
+    renderHome();
+    return syncAll(true);               // on open: upload waiting answers, then fetch fresh decks
+  }).catch(function (e) {
+    render('<div class="hello"><div class="eyebrow">Erro</div><h1>Algo deu errado.</h1></div><p class="msg err">' + esc(e && e.message) + "</p>");
+  });
+})();
