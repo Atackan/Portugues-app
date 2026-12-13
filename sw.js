@@ -1,13 +1,16 @@
 /* Treino service worker: cache-first app shell, network only for everything else (GitHub API).
    Bump VERSION whenever an app file changes, so phones pick up the new version. */
-var VERSION = "treino-v1";
+var VERSION = "treino-v2";
 var SHELL = [
   "./", "index.html", "style.css", "logic.js", "sync.js", "app.js", "manifest.webmanifest",
   "icon-192.png", "icon-512.png", "apple-touch-icon.png"
 ];
 
 self.addEventListener("install", function (e) {
-  e.waitUntil(caches.open(VERSION).then(function (c) { return c.addAll(SHELL); }).then(function () {
+  // cache: "reload" skips the browser's HTTP cache (GitHub Pages lets it keep files 10 min): no stale old files
+  e.waitUntil(caches.open(VERSION).then(function (c) {
+    return c.addAll(SHELL.map(function (u) { return new Request(u, { cache: "reload" }); }));
+  }).then(function () {
     return self.skipWaiting();
   }));
 });

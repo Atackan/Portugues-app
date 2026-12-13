@@ -8,7 +8,8 @@
   var INTERVAL = { 1: 0, 2: 1, 3: 3, 4: 7, 5: 21, 6: 60 };
   var SCENE = "🎬 ";               // "🎬 " (emoji = 2 UTF-16 units, + space)
   var GONE = { conhecido: true, removido: true };
-  var RATINGS = { erros: ["1", "2", "3"], vocab: ["1", "2", "3", "k", "d"] };
+  var RATINGS = { erros: ["1", "2", "3"], vocab: ["1", "2", "3", "k", "d"], sombra: ["1", "2", "3"] };
+  var DECKS = ["erros", "vocab", "sombra"];
 
   /* ---------- dates ---------- */
   function pad(n) { return (n < 10 ? "0" : "") + n; }
@@ -202,6 +203,40 @@
     return ex;
   }
 
+  /* ---------- sombra.py (shadowing clips; phone only) ---------- */
+  // sombra.rate(): a new clip becomes ativo; "1" box 1 + falhas; "2" same box; "3" box+1 + acertos
+  function rateSombra(c, r, today) {
+    if (c.estado === "novo") c.estado = "ativo";
+    var box = int(c.caixa) || 1;
+    if (r === "1") { box = 1; c.falhas = String(int(c.falhas) + 1); }
+    else if (r === "3") { box = Math.min(box + 1, 6); c.acertos = String(int(c.acertos) + 1); }
+    c.caixa = String(box);
+    c.proxima = addDays(today, INTERVAL[box]);
+  }
+  // session: due clips (lowest box, most failed first) + up to `novas` new clips (⭐ first, newest lesson first,
+  // then in lesson order), new ones spread through the reviews. opts.ok(card) = false skips a clip (audio missing).
+  function buildSombra(cards, opts) {
+    opts = opts || {};
+    var today = opts.today || localToday(), n = opts.n == null ? 8 : opts.n, novas = opts.novas == null ? 3 : opts.novas;
+    var ok = opts.ok || function () { return true; };
+    var due = cards.filter(function (c) { return c.estado === "ativo" && c.proxima <= today && ok(c); });
+    shuffle(due, opts.rng);
+    due.sort(function (a, b) { return (int(a.caixa) - int(b.caixa)) || (int(b.falhas) - int(a.falhas)); });
+    var queue = due.slice(0, n);
+    var fresh = cards.filter(function (c) { return c.estado === "novo" && ok(c); });
+    fresh.sort(function (a, b) {
+      return ((b.estrela === "1") - (a.estrela === "1")) || (a.aula < b.aula ? 1 : (a.aula > b.aula ? -1 : 0)) ||
+        (a.tempo < b.tempo ? -1 : (a.tempo > b.tempo ? 1 : 0));
+    });
+    var picked = fresh.slice(0, novas);
+    picked.forEach(function (c, j) { queue.splice(Math.min(queue.length, 1 + 3 * j), 0, c); });
+    return {
+      queue: queue, due: due.length, reviews: queue.length - picked.length, novos: picked.length,
+      left: cards.filter(function (c) { return c.estado === "novo"; }).length,
+      next: minDate(cards.filter(function (c) { return c.estado === "ativo"; }).map(function (c) { return c.proxima; }))
+    };
+  }
+
   /* ---------- sessions (study() loops) ---------- */
   function Session(deck, cards, opts) {
     opts = opts || {};
@@ -209,7 +244,7 @@
     this.cards = cards;                 // the live card list; rate() changes it in place
     this.items = deck === "vocab" ? byItem(cards) : null;
     this.rng = opts.rng || Math.random;
-    var b = deck === "erros" ? buildErros(cards, opts) : buildVocab(cards, opts);
+    var b = deck === "erros" ? buildErros(cards, opts) : (deck === "vocab" ? buildVocab(cards, opts) : buildSombra(cards, opts));
     this.build = b;
     this.queue = b.queue;
     this.i = 0;                         // index of the current card
@@ -225,7 +260,7 @@
     while (this.i < this.queue.length) {
       var c = this.queue[this.i];
       if (this.deck === "vocab" && GONE[c.estado]) { this.i++; continue; }   // k/d on the item's other card
-      this.view = this.deck === "erros" ? this._viewErros(c) : this._viewVocab(c);
+      this.view = this.deck === "erros" ? this._viewErros(c) : (this.deck === "vocab" ? this._viewVocab(c) : this._viewSombra(c));
       return;
     }
   };
@@ -255,6 +290,13 @@
     }
     return v;
   };
+  Session.prototype._viewSombra = function (c) {
+    return {
+      card: c, again: this.requeued.has(c.id), novo: c.estado === "novo", estrela: c.estrela === "1",
+      origem: "aula " + ddmm(c.aula) + (c.tutor ? " · " + c.tutor : "") + (c.tempo ? " · " + c.tempo : ""),
+      frente: c.frase
+    };
+  };
   Session.prototype.current = function () { return this.view; };
   Session.prototype.position = function () { return { n: Math.min(this.i + 1, this.queue.length), total: this.queue.length }; };
   Session.prototype.done = function () { return this.view === null; };
@@ -265,7 +307,8 @@
     var c = v.card, day = quando.slice(0, 10);
     this.i++;
     if (this.deck === "erros") rateErros(this.cards, c, r, day);
-    else rateVocab(this.cards, this.items, c, r, day);
+    else if (this.deck === "vocab") rateVocab(this.cards, this.items, c, r, day);
+    else rateSombra(c, r, day);
     if (r !== "k" && r !== "d") {
       if (r === "1" && !this.requeued.has(c.id)) {   // ask again later in this session
         this.requeued.add(c.id);
@@ -285,19 +328,22 @@
   };
 
   /* ---------- local state = downloaded deck + replay of local events ---------- */
-  // decks = {erros: deckJson, vocab: deckJson}; events = [{id, quando, deck, card_id, r, seq}]
+  // decks = {erros: deckJson, vocab: deckJson, sombra: deckJson or null}; events = [{id, quando, deck, card_id, r, seq}]
   function replay(decks, events) {
     var incl = new Set();
-    ["erros", "vocab"].forEach(function (d) {
+    DECKS.forEach(function (d) {
       ((decks[d] && decks[d].eventos_incluidos) || []).forEach(function (id) { incl.add(id); });
     });
     var st = {
       erros: cloneCards((decks.erros && decks.erros.cards) || []),
       vocab: cloneCards((decks.vocab && decks.vocab.cards) || []),
+      sombra: cloneCards((decks.sombra && decks.sombra.cards) || []),
       applied: 0, skipped: 0, included: 0
     };
     var fById = new Map(st.erros.map(function (c) { return [c.id, c]; }));
     var vById = new Map(st.vocab.map(function (c) { return [c.id, c]; }));
+    var sById = new Map(st.sombra.map(function (c) { return [c.id, c]; }));
+    var maps = { erros: fById, vocab: vById, sombra: sById };
     var items = byItem(st.vocab);
     var evs = events.filter(function (e) {
       if (incl.has(e.id)) { st.included++; return false; }
@@ -308,17 +354,19 @@
     });
     evs.forEach(function (e) {
       var ok = RATINGS[e.deck] && RATINGS[e.deck].indexOf(e.r) >= 0 && /^\d{4}-\d\d-\d\d/.test(e.quando || "");
-      var c = ok ? (e.deck === "erros" ? fById : vById).get(e.card_id) : null;
+      var c = ok ? maps[e.deck].get(e.card_id) : null;
       if (!c) { st.skipped++; return; }  // card no longer exists (deck rebuilt) or bad event: skipped, as in Python
       if (e.deck === "erros") rateErros(st.erros, c, e.r, e.quando.slice(0, 10));
-      else rateVocab(st.vocab, items, c, e.r, e.quando.slice(0, 10));
+      else if (e.deck === "vocab") rateVocab(st.vocab, items, c, e.r, e.quando.slice(0, 10));
+      else rateSombra(c, e.r, e.quando.slice(0, 10));
       st.applied++;
     });
     return st;
   }
 
   root.Logic = {
-    INTERVAL: INTERVAL, SCENE: SCENE, RATINGS: RATINGS,
+    INTERVAL: INTERVAL, SCENE: SCENE, RATINGS: RATINGS, DECKS: DECKS,
+    rateSombra: rateSombra, buildSombra: buildSombra,
     localToday: localToday, localNow: localNow, addDays: addDays, ddmm: ddmm,
     shuffle: shuffle, seededRng: seededRng, uuid: uuid, byItem: byItem, cloneCards: cloneCards,
     weak: weak, weakest: weakest, rateErros: rateErros, buildErros: buildErros,

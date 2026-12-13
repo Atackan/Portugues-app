@@ -6,8 +6,8 @@
 
   var K = { conta: "treino.conta", ajustes: "treino.ajustes", api: "treino.api", sync: "treino.ultimaSync" };
   var GITHUB = "https://api.github.com";
-  var DECKS = { erros: "flashcards.json", vocab: "vocab.json" };
-  var AJUSTES = { nErros: 15, nVocab: 20, novas: 6, antigas: 2 };
+  var DECKS = { erros: "flashcards.json", vocab: "vocab.json", sombra: "sombra.json" };
+  var AJUSTES = { nErros: 15, nVocab: 20, novas: 6, antigas: 2, nSombra: 8, novasSombra: 3 };
   var KEEP_SENT_DAYS = 90;              // telemovel.py lists merged ids for 90 days (JANELA)
 
   /* ---------- localStorage ---------- */
@@ -36,11 +36,12 @@
   function db() {
     if (dbp) return dbp;
     dbp = new Promise(function (ok, fail) {
-      var rq = root.indexedDB.open("treino", 1);
+      var rq = root.indexedDB.open("treino", 2);
       rq.onupgradeneeded = function () {
         var d = rq.result;
         if (!d.objectStoreNames.contains("kv")) d.createObjectStore("kv");
         if (!d.objectStoreNames.contains("eventos")) d.createObjectStore("eventos", { keyPath: "id" });
+        if (!d.objectStoreNames.contains("audio")) d.createObjectStore("audio");   // card id → {md5, bytes}
       };
       rq.onsuccess = function () { ok(rq.result); };
       rq.onerror = function () { fail(rq.error); };
@@ -63,9 +64,82 @@
   function eventos() { return tx("eventos", "readonly", function (s) { return s.getAll(); }); }
 
   function decks() {
-    return Promise.all([kvGet("deck:erros"), kvGet("deck:vocab")]).then(function (r) {
-      return { erros: r[0] || null, vocab: r[1] || null };
+    return Promise.all([kvGet("deck:erros"), kvGet("deck:vocab"), kvGet("deck:sombra")]).then(function (r) {
+      return { erros: r[0] || null, vocab: r[1] || null, sombra: r[2] || null };
     });
+  }
+
+  /* ---------- shadowing audio ----------
+     store "audio": card id -> {md5, bytes: ArrayBuffer}; kv "audio:index": {card id: md5} of the stored clips,
+     kept in the same transaction as each put/delete so it never disagrees with the store. */
+  function audioIndex() { return kvGet("audio:index").then(function (m) { return m || {}; }); }
+  // ids whose stored clip matches the deck's md5
+  function audioOk(deck) {
+    return audioIndex().then(function (idx) {
+      var ok = new Set();
+      ((deck && deck.cards) || []).forEach(function (c) { if (c.md5 && idx[c.id] === c.md5) ok.add(c.id); });
+      return ok;
+    });
+  }
+  // one transaction over "audio" + "kv": fn(audioStore) changes clips, upd(index) the same ids in the index
+  function audioTx(fn, upd) {
+    return db().then(function (d) {
+      return new Promise(function (ok, failT) {
+        var t = d.transaction(["audio", "kv"], "readwrite"), kv = t.objectStore("kv");
+        fn(t.objectStore("audio"));
+        var rq = kv.get("audio:index");
+        rq.onsuccess = function () { var m = rq.result || {}; upd(m); kv.put(m, "audio:index"); };
+        t.oncomplete = function () { ok(); };
+        t.onerror = function () { failT(t.error); };
+        t.onabort = function () { failT(t.error); };
+      });
+    });
+  }
+  // an MP3 Blob for one clip (an explicit type: iOS needs it to play a blob URL), or null
+  function audioBlob(id) {
+    return tx("audio", "readonly", function (s) { return s.get(id); }).then(function (v) {
+      return v && v.bytes ? new Blob([v.bytes], { type: "audio/mpeg" }) : null;
+    });
+  }
+  var baixandoAudio = null;
+  // download the clips that are missing or changed (4 at a time) and delete clips that left the deck;
+  // progress(done, total) after each clip. Resolves {baixados, falhas, total}; rejects on a token error.
+  function baixarAudios(progress) {
+    if (baixandoAudio) return baixandoAudio;
+    baixandoAudio = Promise.all([kvGet("deck:sombra"), audioIndex()]).then(function (r) {
+      var deck = r[0], idx = r[1], c = conta();
+      if (!deck || !c) return { baixados: 0, falhas: 0, total: 0 };
+      var ids = new Set(deck.cards.map(function (x) { return x.id; }));
+      var old = Object.keys(idx).filter(function (k) { return !ids.has(k); });
+      var todo = deck.cards.filter(function (x) { return x.audio && x.md5 && idx[x.id] !== x.md5; });
+      var done = 0, falhas = 0, i = 0, parar = null;
+      var limpar = old.length ? audioTx(function (s) { old.forEach(function (k) { s.delete(k); }); },
+        function (m) { old.forEach(function (k) { delete m[k]; }); }) : Promise.resolve();
+      function next() {
+        if (parar || i >= todo.length) return Promise.resolve();
+        var card = todo[i++];
+        return root.fetch(url(c, card.audio.split("/").map(encodeURIComponent).join("/")), {
+          headers: headers(c, { Accept: "application/vnd.github.raw+json" }), cache: "no-store"
+        }).then(function (resp) {
+          if (!resp.ok) throw fail(resp);
+          return resp.arrayBuffer();
+        }).then(function (buf) {
+          return audioTx(function (s) { s.put({ md5: card.md5, bytes: buf }, card.id); },
+            function (m) { m[card.id] = card.md5; });
+        }).then(function () { done++; }, function (e) {
+          falhas++;
+          if (e instanceof SyncError && e.kind === "token") parar = e;   // no point going on
+        }).then(function () {
+          if (progress) progress(done, todo.length);
+          return next();
+        });
+      }
+      return Promise.all([limpar, next(), next(), next(), next()]).then(function () {
+        if (parar) throw parar;
+        return { baixados: done, falhas: falhas, total: todo.length };
+      });
+    }).then(function (r) { baixandoAudio = null; return r; }, function (e) { baixandoAudio = null; throw e; });
+    return baixandoAudio;
   }
 
   // store a new answer event (unsent); seq keeps the recording order within the same minute
@@ -100,10 +174,11 @@
     return new SyncError("rede", "Sem conexão com o GitHub.");
   }
 
-  function baixarDeck(c, nome) {
+  function baixarDeck(c, nome, opcional) {
     return root.fetch(url(c, "deck/" + DECKS[nome]), {
       headers: headers(c, { Accept: "application/vnd.github.raw+json" }), cache: "no-store"
     }).then(function (r) {
+      if (opcional && r.status === 404) return { cards: [], eventos_incluidos: [], vazio: true };   // not exported yet
       if (!r.ok) throw fail(r);
       return r.json();
     }).then(function (j) {
@@ -140,7 +215,7 @@
         var body = {
           dispositivo: "iphone",
           eventos: evs.map(function (e) {
-            return { id: e.id, quando: e.quando, deck: e.deck, card_id: e.card_id, r: e.r, frente: e.frente };
+            return { id: e.id, quando: e.quando, deck: e.deck, card_id: e.card_id, r: e.r, frente: e.frente || "" };
           })
         };
         var nome = stamp(new Date()) + "-" + rand(6) + ".json";
@@ -160,12 +235,12 @@
     return subindo;
   }
 
-  // download both decks, store them, drop local events the laptop already merged
+  // download the three decks (shadowing optional), store them, drop local events the laptop already merged
   function baixar(cOverride) {
     var c = cOverride || conta();
     if (!c) return Promise.reject(new SyncError("conta", "Configure a conta do GitHub primeiro."));
-    return Promise.all([baixarDeck(c, "erros"), baixarDeck(c, "vocab")]).then(function (ds) {
-      var incl = new Set((ds[0].eventos_incluidos || []).concat(ds[1].eventos_incluidos || []));
+    return Promise.all([baixarDeck(c, "erros"), baixarDeck(c, "vocab"), baixarDeck(c, "sombra", true)]).then(function (ds) {
+      var incl = new Set((ds[0].eventos_incluidos || []).concat(ds[1].eventos_incluidos || [], ds[2].eventos_incluidos || []));
       var gerado = (ds[0].gerado_em || ds[1].gerado_em || Logic.localNow()).slice(0, 10);
       var limite = Logic.addDays(gerado, -KEEP_SENT_DAYS);
       return eventos().then(function (all) {
@@ -178,13 +253,14 @@
             var t = d.transaction(["kv", "eventos"], "readwrite");
             t.objectStore("kv").put(ds[0], "deck:erros");
             t.objectStore("kv").put(ds[1], "deck:vocab");
+            t.objectStore("kv").put(ds[2], "deck:sombra");
             drop.forEach(function (e) { t.objectStore("eventos").delete(e.id); });
             t.oncomplete = function () { ok(); };
             t.onerror = function () { failT(t.error); };
           });
         }).then(function () {
           save(K.sync, Logic.localNow());
-          return { removidos: drop.length, erros: ds[0].cards.length, vocab: ds[1].cards.length };
+          return { removidos: drop.length, erros: ds[0].cards.length, vocab: ds[1].cards.length, sombra: ds[2].cards.length };
         });
       });
     });
@@ -194,6 +270,7 @@
     conta: conta, setConta: setConta, ajustes: ajustes, setAjustes: setAjustes, AJUSTES: AJUSTES,
     ultimaSync: ultimaSync, apiFromUrl: apiFromUrl, apiBase: apiBase,
     decks: decks, eventos: eventos, pendentes: pendentes, addEvento: addEvento,
-    enviar: enviar, baixar: baixar, SyncError: SyncError
+    enviar: enviar, baixar: baixar, SyncError: SyncError,
+    audioOk: audioOk, audioBlob: audioBlob, baixarAudios: baixarAudios
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

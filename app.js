@@ -1,4 +1,4 @@
-/* Treino: UI. Screens: setup, início, ajustes, cartão (erros / vocab), fim. Logic in logic.js, storage in sync.js. */
+/* Treino: UI. Screens: setup, início, ajustes, cartão (erros / vocab / sombra), fim. Logic in logic.js, storage in sync.js. */
 (function () {
   "use strict";
   var L = window.Logic, S = window.Sync;
@@ -6,9 +6,11 @@
   var params = new URLSearchParams(location.search);
 
   var st = {
-    screen: "", cards: { erros: [], vocab: [] }, decks: { erros: null, vocab: null }, pend: 0,
+    screen: "", cards: { erros: [], vocab: [], sombra: [] }, decks: { erros: null, vocab: null, sombra: null }, pend: 0,
     session: null, flipped: false, end: null, busy: false, syncMsg: "", syncErr: false, saving: Promise.resolve(),
-    replay: null
+    replay: null,
+    audioOk: new Set(), audioProg: null,   // shadowing clips stored on this device; download progress [done, total]
+    sb: null                               // shadowing card state (see sombraReset)
   };
   window.__treino = st;                 // read-only view for debugging and tests (does nothing by itself)
 
@@ -25,9 +27,12 @@
   function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
   function words(n) { return n < WORDS.length ? WORDS[n] : String(n); }
   function stampHuman(q) { return q ? q.slice(8, 10) + "/" + q.slice(5, 7) + " " + q.slice(11, 16) : ""; }
-  function deckName(d) { return d === "erros" ? "Erros" : "Vocabulário"; }
+  function deckName(d) { return d === "erros" ? "Erros" : (d === "vocab" ? "Vocabulário" : "Shadowing"); }
   function opts(deck) {
     var a = S.ajustes();
+    if (deck === "sombra") {
+      return { n: a.nSombra, novas: a.novasSombra, today: L.localToday(), ok: function (c) { return st.audioOk.has(c.id); } };
+    }
     return deck === "erros" ? { n: a.nErros, today: L.localToday() }
       : { n: a.nVocab, novas: a.novas, antigas: a.antigas, today: L.localToday() };
   }
@@ -66,14 +71,17 @@
       var rp = L.replay(r[0], r[1]);
       st.cards.erros = rp.erros;
       st.cards.vocab = rp.vocab;
+      st.cards.sombra = rp.sombra;
       st.replay = { applied: rp.applied, skipped: rp.skipped, included: rp.included };
       st.pend = r[1].filter(function (e) { return !e.enviado; }).length;
+      return S.audioOk(r[0].sombra).then(function (ok) { st.audioOk = ok; });
     });
   }
   function counts() {
     return {
       erros: L.buildErros(st.cards.erros, opts("erros")),
-      vocab: L.buildVocab(st.cards.vocab, opts("vocab"))
+      vocab: L.buildVocab(st.cards.vocab, opts("vocab")),
+      sombra: L.buildSombra(st.cards.sombra, opts("sombra"))
     };
   }
 
@@ -94,6 +102,29 @@
       st.syncErr = true;
     }).then(refresh).then(function () {
       st.busy = false;
+      if (st.screen === "home") renderHome();
+      if (!st.syncErr) audioSync();
+    });
+  }
+  // fetch the shadowing clips this device does not have yet (in the background; the home tile shows progress)
+  function audioSync() {
+    if (!st.decks.sombra || !st.decks.sombra.cards.length || st.audioProg) return Promise.resolve();
+    var falta = st.decks.sombra.cards.filter(function (c) { return !st.audioOk.has(c.id); }).length;
+    if (!falta) return Promise.resolve();
+    st.audioProg = [0, falta];
+    if (st.screen === "home") renderHome();
+    var last = 0;
+    return S.baixarAudios(function (done, total) {
+      st.audioProg = [done, total];
+      if (st.screen === "home" && Date.now() - last > 400) { last = Date.now(); renderHome(); }
+    }).then(function (r) {
+      if (r.falhas) { st.syncMsg = plural(r.falhas, "áudio não baixou", "áudios não baixaram") + " (tento de novo na próxima vez)."; st.syncErr = true; }
+    }, function (e) {
+      st.syncMsg = e && e.message ? e.message : "Falha ao baixar os áudios."; st.syncErr = true;
+    }).then(function () {
+      return S.audioOk(st.decks.sombra).then(function (ok) { st.audioOk = ok; });
+    }).then(function () {
+      st.audioProg = null;
       if (st.screen === "home") renderHome();
     });
   }
@@ -139,6 +170,17 @@
     function deckBtn(d) {
       var meta, empty;
       if (!have) { meta = "Baralho ainda não baixado"; empty = true; }
+      else if (d === "sombra") {
+        var sd = st.decks.sombra, total = sd ? sd.cards.length : 0;
+        empty = !k.sombra.queue.length;
+        if (!total) meta = "Ainda sem clipes";
+        else if (st.audioProg) meta = "Baixando áudios… <b>" + st.audioProg[0] + "</b> / " + st.audioProg[1] +
+          (empty ? "" : " · já dá para começar");
+        else if (empty) meta = !st.audioOk.size ? "Áudios ainda não baixados" :
+          "Nenhum clipe para hoje 🎉" + (k.sombra.next ? " Próximo: " + L.ddmm(k.sombra.next) : "");
+        if (!empty && !st.audioProg) meta = "<b>" + k.sombra.reviews + "</b> " + (k.sombra.reviews === 1 ? "revisão" : "revisões") +
+          " + <b>" + k.sombra.novos + "</b> " + (k.sombra.novos === 1 ? "novo" : "novos");
+      }
       else if (d === "erros") {
         empty = !k.erros.queue.length;
         meta = empty ? "Nenhum cartão para hoje 🎉" + (k.erros.next ? " Próximo: " + L.ddmm(k.erros.next) : "")
@@ -146,7 +188,8 @@
       } else {
         empty = !k.vocab.queue.length;
         meta = empty ? "Nenhum cartão para hoje 🎉" + (k.vocab.next ? " Próxima revisão: " + L.ddmm(k.vocab.next) : "")
-          : "<b>" + k.vocab.reviews + "</b> revisões + <b>" + k.vocab.novos + "</b> novos";
+          : "<b>" + k.vocab.reviews + "</b> " + (k.vocab.reviews === 1 ? "revisão" : "revisões") +
+            " + <b>" + k.vocab.novos + "</b> " + (k.vocab.novos === 1 ? "novo" : "novos");
       }
       return '<button class="deck" data-act="start" data-deck="' + d + '"' + (empty ? " disabled" : "") + ">" +
         '<div class="name">' + deckName(d) + '</div><div class="meta">' + meta + "</div>" +
@@ -157,7 +200,7 @@
     var line = pend + " · " + (last ? 'última sincronização <span class="nowrap">' + stampHuman(last) + "</span>" : "ainda sem sincronização");
     render(
       '<div class="hello"><div class="eyebrow">Treino de hoje</div><h1>' + hi + "<br>Uns minutinhos?</h1></div>" +
-      '<nav class="decks">' + deckBtn("erros") + deckBtn("vocab") + "</nav>" +
+      '<nav class="decks">' + deckBtn("erros") + deckBtn("vocab") + deckBtn("sombra") + "</nav>" +
       '<p class="sync"><span class="dot' + (st.pend ? " wait" : "") + '"></span><span>' + line +
       (st.syncMsg ? '<br><span class="' + (st.syncErr ? "err" : "") + '">' + esc(st.syncMsg) + "</span>" : "") + "</span></p>" +
       '<div class="actions">' +
@@ -184,6 +227,8 @@
       '<div class="eyebrow" style="margin-top:8px">Vocabulário</div>' +
       num("nVocab", "Revisões por sessão", a.nVocab) +
       '<div class="grid2">' + num("novas", "Novos das aulas", a.novas) + num("antigas", "Novos da lista antiga", a.antigas) + "</div>" +
+      '<div class="eyebrow" style="margin-top:8px">Shadowing</div>' +
+      '<div class="grid2">' + num("nSombra", "Revisões por sessão", a.nSombra) + num("novasSombra", "Clipes novos", a.novasSombra) + "</div>" +
       '<button class="primary" type="submit">Salvar</button>' +
       "</form>" +
       '<p class="msg ok">' + esc(msg || "") + "</p>" +
@@ -196,6 +241,7 @@
   }
 
   function renderCard() {
+    if (st.session.deck === "sombra") { renderSombra(); return; }
     st.screen = "card";
     var s = st.session, v = s.current(), pos = s.position(), d = s.deck, c = v.card;
     var answered = s.i, pct = Math.round(100 * answered / Math.max(1, s.queue.length));
@@ -262,11 +308,16 @@
   function renderEnd() {
     st.screen = "end";
     var e = st.end, t = e.tally, n = t[1] + t[2] + t[3];
-    var title = n ? "Boa! " + cap(words(n)) + (n === 1 ? " cartão feito." : " cartões feitos.") : "Sessão encerrada.";
-    var other = e.deck === "erros" ? "vocab" : "erros";
-    var otherHas = st.decks.erros && st.decks.vocab && counts()[other].queue.length > 0;
+    var title = !n ? "Sessão encerrada." : e.deck === "sombra"
+      ? "Boa! " + cap(words(n)) + (n === 1 ? " clipe feito." : " clipes feitos.")
+      : "Boa! " + cap(words(n)) + (n === 1 ? " cartão feito." : " cartões feitos.");
+    var k = st.decks.erros && st.decks.vocab ? counts() : null;
+    var other = L.DECKS.filter(function (d) { return d !== e.deck && k && k[d].queue.length > 0; })[0];
+    var otherHas = !!other;
     var extra = "";
-    if (e.deck === "erros") {
+    if (e.deck === "sombra") {
+      extra = '<p class="left">Ainda <b>' + e.left + "</b> " + (e.left === 1 ? "clipe novo" : "clipes novos") + " no baralho.</p>";
+    } else if (e.deck === "erros") {
       extra = '<div class="weak"><div class="label" style="margin-top:0">Padrões mais fracos agora</div><div class="row">' +
         (e.weak || []).map(function (w) {
           return '<span class="p">' + esc(w[0] || "geral") + "<small>" + Math.round(100 * w[1]) + "%</small></span>";
@@ -294,17 +345,211 @@
     );
   }
 
+  /* ---------- shadowing (deck "sombra") ----------
+     One clip in three steps (Hamada 2021 / Kadota 2007, shortened):
+     0 👂 listen without the text, then repeat from memory (delayed imitation);
+     1 📖 shadow together with the text (speed 0.75× / 1×, repeat with a pause);
+     2 🎯 shadow without the text, optionally record yourself and compare; rate how step 2 went. */
+  var player = new Audio();             // one element for the whole app: iOS lets it play again once a tap started it
+  player.preload = "auto";
+  if ("preservesPitch" in player) player.preservesPitch = true;
+  try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) { /* not on this browser */ }
+  var mine = new Audio();               // your own recording
+  var loopTimer = null;
+
+  function sombraReset(next) {
+    stopAudio();
+    if (st.sb) {
+      if (st.sb.recording) stopRec(true);
+      if (st.sb.url) URL.revokeObjectURL(st.sb.url);
+      if (st.sb.recUrl) URL.revokeObjectURL(st.sb.recUrl);
+    }
+    var keep = st.sb || {};
+    st.sb = next ? Object.assign({ step: 0, url: null, recUrl: null, recording: false, peek: false, msg: "",
+      playing: "", speed: keep.speed || 1, loop: keep.loop || false, id: null }, next) : null;
+  }
+  // new clip: load its audio from IndexedDB, show step 0 and play it once
+  function sombraEnter() {
+    var v = st.session.current();
+    sombraReset({ id: v.card.id });
+    renderSombra();
+    var id = v.card.id;
+    S.audioBlob(id).then(function (blob) {
+      if (!st.sb || st.sb.id !== id) return;
+      if (!blob) { st.sb.msg = "Áudio não encontrado neste iPhone. Toque em Atualizar no início."; renderSombra(); return; }
+      st.sb.url = URL.createObjectURL(blob);
+      player.src = st.sb.url;
+      play("tutor");
+    });
+  }
+  function stopAudio() {
+    clearTimeout(loopTimer); loopTimer = null;
+    try { player.pause(); mine.pause(); } catch (e) { /* nothing playing */ }
+    if (st.sb) st.sb.playing = "";
+  }
+  function play(who) {
+    var sb = st.sb;
+    if (!sb) return;
+    stopAudio();
+    var el = who === "mine" ? mine : player;
+    if (who === "mine" && !sb.recUrl) return;
+    if (who === "tutor" && !sb.url) return;
+    el.playbackRate = who === "mine" ? 1 : sb.speed;
+    if ("preservesPitch" in el) el.preservesPitch = true;
+    el.currentTime = 0;
+    sb.playing = who;
+    var p = el.play();
+    if (p && p.catch) p.catch(function () { if (st.sb) { st.sb.playing = ""; renderSombra(); } });  // autoplay refused: tap ▶
+    renderSombra();
+  }
+  function ended(who) {
+    var sb = st.sb;
+    if (!sb || sb.playing !== who) return;
+    if (who === "tutor" && sb.loop && sb.step > 0) {   // repeat after a pause long enough to say it once more
+      var pause = Math.max(1200, Math.min(6000, 1000 * (player.duration || 3) / sb.speed));
+      loopTimer = setTimeout(function () { if (st.sb === sb && sb.loop) play("tutor"); }, pause);
+      return;
+    }
+    sb.playing = "";
+    renderSombra();
+  }
+  player.addEventListener("ended", function () { ended("tutor"); });
+  mine.addEventListener("ended", function () { ended("mine"); });
+
+  // recording: a fresh getUserMedia per take and every track stopped afterwards (iOS home-screen apps lose the
+  // microphone otherwise); the take stays in memory only, never saved or sent
+  var rec = null;
+  function startRec() {
+    var sb = st.sb;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      sb.msg = "Gravar não funciona neste navegador."; renderSombra(); return;
+    }
+    stopAudio();
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      if (st.sb !== sb) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+      var type = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].filter(function (t) {
+        return MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t);
+      })[0];
+      var mr = type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream), chunks = [];
+      rec = { mr: mr, stream: stream, sb: sb, discard: false };
+      mr.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+      mr.onstop = function () {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        var r = rec; rec = null;
+        if (!r || r.discard || st.sb !== sb) return;
+        if (sb.recUrl) URL.revokeObjectURL(sb.recUrl);
+        sb.recUrl = chunks.length ? URL.createObjectURL(new Blob(chunks, { type: mr.mimeType || type || "audio/mp4" })) : null;
+        mine.src = sb.recUrl || "";
+        sb.recording = false;
+        renderSombra();
+        if (sb.recUrl) setTimeout(function () { if (st.sb === sb) play("mine"); }, 150);
+      };
+      mr.start();
+      sb.recording = true; sb.msg = "";
+      renderSombra();
+    }, function () {
+      sb.msg = "Sem acesso ao microfone. (Ajustes do iPhone → Safari → Microfone, ou permita quando o app pedir.)";
+      renderSombra();
+    });
+  }
+  function stopRec(discard) {
+    if (!rec) { if (st.sb) st.sb.recording = false; return; }
+    rec.discard = !!discard;
+    try { rec.mr.stop(); } catch (e) { rec.stream.getTracks().forEach(function (t) { t.stop(); }); rec = null; }
+    if (st.sb) st.sb.recording = false;
+  }
+
+  function renderSombra() {
+    st.screen = "sombra";
+    var s = st.session, v = s.current(), pos = s.position(), c = v.card, sb = st.sb;
+    if (!sb) return;
+    var pct = Math.round(100 * s.i / Math.max(1, s.queue.length));
+    var steps = ["👂 Ouça sem o texto", "📖 Fale junto com o texto", "🎯 Agora sem o texto"];
+    var head = '<header><div class="bar"><button class="quiet" data-act="stop">Parar</button>' +
+      '<span class="count">' + pos.n + " / " + pos.total + "</span>" +
+      '<span class="quiet right">Shadowing</span></div>' +
+      '<div class="progress"><span style="width:' + pct + '%"></span></div></header>';
+    var dots = '<div class="steps">' + steps.map(function (t, i) {
+      return '<span class="' + (i === sb.step ? "on" : (i < sb.step ? "done" : "")) + '"></span>';
+    }).join("") + "</div>";
+    var tags = '<div class="tags">' + (v.estrela ? '<span class="tag">⭐ principal</span>' : "") +
+      (v.novo ? '<span class="tag">🆕 novo</span>' : "") + (v.again ? '<span class="tag plain">de novo</span>' : "") +
+      '<span class="tag plain">' + esc(v.origem) + "</span></div>";
+    var showText = sb.step === 1 || sb.peek;
+    var text = showText ? '<p class="sentence">' + esc(c.frase) + "</p>" +
+      (c.porque ? '<p class="hint">💡 ' + rich(c.porque) + "</p>" : "")
+      : '<p class="sentence hidden" aria-label="texto escondido">· · ·</p>' +
+        (sb.step === 2 ? '<button class="link soft peek" data-act="sb-peek">Mostrar o texto</button>' : "");
+    var how = [
+      "Ouça 1–2×. Depois conte até 3 e repita de memória, em voz alta.",
+      "Fale junto com o áudio, 2–3×: mesmo ritmo, mesma melodia.",
+      "Fale junto sem ler. Se quiser, grave-se e compare."
+    ][sb.step];
+    var playing = sb.playing === "tutor";
+    var ctl = '<div class="player">' +
+      '<button class="play" data-act="sb-play"' + (sb.url ? "" : " disabled") + ' aria-label="' + (playing ? "Parar" : "Ouvir") + '">' +
+      (playing ? "&#9632;&#xFE0E;" : "&#9654;&#xFE0E;") + "</button>" +
+      '<div class="toggles">' +
+      '<button class="chip' + (sb.speed < 1 ? " on" : "") + '" data-act="sb-speed">' + (sb.speed < 1 ? "0,75×" : "1×") + "</button>" +
+      (sb.step > 0 ? '<button class="chip' + (sb.loop ? " on" : "") + '" data-act="sb-loop">🔁 repetir</button>' : "") +
+      "</div></div>";
+    var recBox = "";
+    if (sb.step === 2) {
+      recBox = '<div class="rec">' + (sb.recording
+        ? '<button class="chip rec-on" data-act="sb-rec">● Gravando… toque para parar</button>'
+        : '<button class="chip" data-act="sb-rec">🎙 ' + (sb.recUrl ? "Gravar de novo" : "Gravar-me") + "</button>" +
+          (sb.recUrl ? '<button class="chip' + (sb.playing === "mine" ? " on" : "") + '" data-act="sb-mine">&#9654;&#xFE0E; a minha voz</button>' : "")) +
+        "</div>";
+    }
+    var body = '<div class="kind">' + (sb.step + 1) + " · " + steps[sb.step] + "</div>" + dots + tags + text + ctl + recBox +
+      (sb.msg ? '<p class="msg err">' + esc(sb.msg) + "</p>" : "");
+    var foot;
+    if (sb.step < 2) {
+      foot = '<footer><button class="primary" data-act="sb-next">' + (sb.step === 0 ? "Ver o texto" : "Agora sem o texto") +
+        "</button></footer>";
+    } else {
+      foot = '<footer><p class="ask">Como saiu sem o texto?</p><div class="rate">' +
+        '<button data-act="rate" data-r="1"><span class="n">1</span><span class="w">travei</span></button>' +
+        '<button class="mid" data-act="rate" data-r="2"><span class="n">2</span><span class="w">quase</span></button>' +
+        '<button class="good" data-act="rate" data-r="3"><span class="n">3</span><span class="w">natural</span></button></div></footer>';
+    }
+    render(head + '<section class="stage"><article class="card sombra">' + body + "</article>" +
+      '<p class="whisper">' + how + "</p></section>" + foot, "session");
+  }
+  function sombraAct(act) {
+    var sb = st.sb;
+    if (!sb || st.screen !== "sombra") return;
+    if (act === "sb-play") { if (sb.playing === "tutor") { stopAudio(); renderSombra(); } else play("tutor"); }
+    else if (act === "sb-speed") { sb.speed = sb.speed < 1 ? 1 : 0.75; player.playbackRate = sb.speed; renderSombra(); }
+    else if (act === "sb-loop") { sb.loop = !sb.loop; if (!sb.loop) clearTimeout(loopTimer); renderSombra(); }
+    else if (act === "sb-peek") { sb.peek = true; renderSombra(); }
+    else if (act === "sb-rec") { if (sb.recording) stopRec(false); else startRec(); }
+    else if (act === "sb-mine") { if (sb.playing === "mine") { stopAudio(); renderSombra(); } else play("mine"); }
+    else if (act === "sb-next") {
+      sb.step = Math.min(2, sb.step + 1); sb.peek = false;
+      if (sb.step === 1) play("tutor"); else { stopAudio(); renderSombra(); }
+    }
+  }
+  function sombraKey(ev) {                // laptop: space = play/stop, enter = next step, 1/2/3 = rate, q = stop
+    var k = ev.key.toLowerCase(), sb = st.sb;
+    if (!sb) return;
+    if (k === " ") { ev.preventDefault(); sombraAct("sb-play"); }
+    else if (k === "enter" && sb.step < 2) { ev.preventDefault(); sombraAct("sb-next"); }
+    else if (sb.step === 2 && (k === "1" || k === "2" || k === "3")) rate(k);
+    else if (k === "q" || k === "escape") finish();
+  }
+
   /* ---------- actions ---------- */
   function start(deck) {
     if (!st.decks.erros || !st.decks.vocab) return;
     var s = new L.Session(deck, st.cards[deck], opts(deck));
     if (s.done()) { renderHome(); return; }
     st.session = s; st.flipped = false;
-    renderCard();
+    if (deck === "sombra") sombraEnter(); else renderCard();
   }
   function rate(r) {
     var s = st.session;
-    if (!s || !st.flipped) return;
+    if (!s || !(st.flipped || (s.deck === "sombra" && st.sb && st.sb.step === 2))) return;
     var ev = s.answer(r, L.localNow());
     if (!ev) return;
     // each answer is its own link: one failed IndexedDB write must not block the later ones
@@ -316,18 +561,23 @@
     });
     st.pend++;
     st.flipped = false;
-    if (s.done()) finish(); else renderCard();
+    if (s.done()) finish(); else if (s.deck === "sombra") sombraEnter(); else renderCard();
   }
   function finish() {
     var s = st.session;
     st.session = null;
+    sombraReset(null);
     if (!s.events.length) { renderHome(); return; }
+    function left() {
+      return s.deck === "sombra" ? st.cards.sombra.filter(function (c) { return c.estado === "novo"; }).length
+        : L.freshLeft(st.cards.vocab);
+    }
     st.end = { deck: s.deck, tally: s.tally(), upload: "enviando", erro: "",
-      weak: L.weakest(st.cards.erros, 3), left: L.freshLeft(st.cards.vocab) };
+      weak: L.weakest(st.cards.erros, 3), left: left() };
     renderEnd();
     st.saving.then(refresh).then(function () {
       st.end.weak = L.weakest(st.cards.erros, 3);
-      st.end.left = L.freshLeft(st.cards.vocab);
+      st.end.left = left();
       renderEnd();
       st.busy = true;
       return upload().then(function () { st.end.upload = "ok"; }, function (e) {
@@ -365,7 +615,8 @@
       return isNaN(x) ? dflt : Math.max(0, Math.min(200, x));
     }
     var d = S.AJUSTES;
-    S.setAjustes({ nErros: v("nErros", d.nErros), nVocab: v("nVocab", d.nVocab), novas: v("novas", d.novas), antigas: v("antigas", d.antigas) });
+    S.setAjustes({ nErros: v("nErros", d.nErros), nVocab: v("nVocab", d.nVocab), novas: v("novas", d.novas), antigas: v("antigas", d.antigas),
+      nSombra: v("nSombra", d.nSombra), novasSombra: v("novasSombra", d.novasSombra) });
     renderSettings("Salvo.");
   }
 
@@ -382,6 +633,7 @@
     else if (act === "send") { st.syncMsg = ""; sendNow().then(function () { if (st.screen === "settings") renderSettings(); }); }
     else if (act === "settings") renderSettings();
     else if (act === "setup") renderSetup();
+    else if (act.indexOf("sb-") === 0) sombraAct(act, b);
   });
   main.addEventListener("submit", function (ev) {
     ev.preventDefault();
@@ -389,13 +641,16 @@
     else if (ev.target.id === "ajustes") saveSettings(ev.target);
   });
   document.addEventListener("keydown", function (ev) {   // keyboard, for a laptop browser
-    if (st.screen !== "card" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (st.screen === "sombra") { sombraKey(ev); return; }
+    if (st.screen !== "card") return;
     var k = ev.key.toLowerCase();
     if (!st.flipped && (k === " " || k === "enter")) { ev.preventDefault(); st.flipped = true; renderCard(); }
     else if (st.flipped && (k === "1" || k === "2" || k === "3" || (st.session.deck === "vocab" && (k === "k" || k === "d")))) rate(k);
     else if (k === "q" || k === "escape") finish();
   });
   document.addEventListener("visibilitychange", function () {  // back in the app: send what is waiting
+    if (document.visibilityState === "hidden") { stopAudio(); if (st.sb && st.sb.recording) stopRec(); }
     if (document.visibilityState === "visible" && S.conta() && !st.session && !st.busy && st.pend) {
       sendNow();
     }

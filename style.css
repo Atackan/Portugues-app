@@ -159,6 +159,30 @@ h1 {
 .lines .en { font-family: var(--serif); font-size: 21px; color: var(--ink); line-height: 1.35; }
 .whisper { text-align: center; font-size: 13.5px; color: var(--ink-faint); margin-top: 18px; }
 
+/* shadowing card */
+.steps { display: flex; gap: 6px; margin-top: 14px; }
+.steps span { flex: 1; height: 3px; border-radius: 2px; background: var(--line); }
+.steps span.done { background: var(--accent-tint-2); }
+.steps span.on { background: var(--accent); }
+.sentence.hidden { color: var(--ink-faint); letter-spacing: .3em; text-align: center; }
+.peek { display: flex; margin: 4px auto 0; }
+.player { display: flex; align-items: center; gap: 14px; margin-top: 26px; }
+.play {
+  width: 64px; height: 64px; border-radius: 32px; background: var(--accent); color: var(--accent-ink);
+  display: flex; align-items: center; justify-content: center; font-size: 24px; flex: none; text-align: center;
+  padding-left: 3px;
+}
+.play:disabled { opacity: .4; }
+.play:active, .chip:active { transform: scale(.96); }
+.toggles, .rec { display: flex; gap: 8px; flex-wrap: wrap; }
+.rec { margin-top: 18px; }
+.chip {
+  min-height: 40px; padding: 0 14px; border-radius: 20px; border: 1px solid var(--line); background: var(--paper);
+  font-size: 14.5px; color: var(--ink-soft); display: inline-flex; align-items: center;
+}
+.chip.on { background: var(--accent-tint); border-color: var(--accent-tint-2); color: var(--accent); font-weight: 600; }
+.chip.rec-on { background: var(--warn); border-color: var(--warn); color: #fff; font-weight: 600; }
+
 /* buttons */
 .primary {
   display: flex; align-items: center; justify-content: center; min-height: 54px; width: 100%;
