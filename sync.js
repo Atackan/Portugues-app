@@ -6,7 +6,9 @@
 
   var K = { conta: "treino.conta", ajustes: "treino.ajustes", api: "treino.api", sync: "treino.ultimaSync" };
   var GITHUB = "https://api.github.com";
-  var DECKS = { erros: "flashcards.json", vocab: "vocab.json", sombra: "sombra.json", fala: "fala.json" };
+  var DECKS = { erros: "flashcards.json", vocab: "vocab.json", sombra: "sombra.json", fala: "fala.json",
+    exercicios: "exercicios.json", semana: "semana.json" };
+  var EXTRA = { fala: "temas", exercicios: "folhas", semana: "partes" };   // optional decks: their list field
   var AJUSTES = { nErros: 15, nVocab: 20, novas: 6, antigas: 2, nSombra: 8, novasSombra: 3 };
   var KEEP_SENT_DAYS = 90;              // telemovel.py lists merged ids for 90 days (JANELA)
 
@@ -64,9 +66,68 @@
   function eventos() { return tx("eventos", "readonly", function (s) { return s.getAll(); }); }
 
   function decks() {
-    return Promise.all([kvGet("deck:erros"), kvGet("deck:vocab"), kvGet("deck:sombra"), kvGet("deck:fala")]).then(function (r) {
-      return { erros: r[0] || null, vocab: r[1] || null, sombra: r[2] || null, fala: r[3] || null };
+    return Promise.all([kvGet("deck:erros"), kvGet("deck:vocab"), kvGet("deck:sombra"), kvGet("deck:fala"),
+      kvGet("deck:exercicios"), kvGet("deck:semana")]).then(function (r) {
+      return { erros: r[0] || null, vocab: r[1] || null, sombra: r[2] || null, fala: r[3] || null,
+        exercicios: r[4] || null, semana: r[5] || null };
     });
+  }
+
+  /* ---------- exercise answers: kv "ex:<sheet file>" = {slot id: {texto, base, enviado}} ----------
+     base = the sheet's answer when you started typing (the laptop refuses to overwrite an answer changed there since).
+     A slot leaves this store once the downloaded sheet shows the same text (the laptop wrote it in). */
+  function exGet(arquivo) { return kvGet("ex:" + arquivo).then(function (v) { return v || {}; }); }
+  function exPut(arquivo, v) { return kvPut("ex:" + arquivo, v); }
+  // drop slots the laptop already has (same text) or that were corrected; returns the cleaned map
+  function exLimpar(folha) {
+    return exGet(folha.arquivo).then(function (loc) {
+      var deck = {};
+      folha.blocos.forEach(function (b) { b.partes.forEach(function (p) { if (p.tipo === "slot") deck[p.id] = p; }); });
+      var mudou = false;
+      Object.keys(loc).forEach(function (id) {
+        var p = deck[id], txt = p ? (p.prefixo ? p.prefixo + "\n" + p.resposta : p.resposta) : null;
+        if (!p || p.correcao || (loc[id].enviado && norm(txt) === norm(loc[id].texto))) { delete loc[id]; mudou = true; }
+      });
+      return (mudou ? exPut(folha.arquivo, loc) : Promise.resolve()).then(function () { return loc; });
+    });
+  }
+  function norm(s) { return String(s || "").trim().split("\n").map(function (x) { return x.replace(/\s+$/, ""); }).join("\n"); }
+  function exPendentes() {
+    return tx("kv", "readonly", function (s) { return s.getAllKeys(); }).then(function (keys) {
+      return Promise.all(keys.filter(function (k) { return String(k).indexOf("ex:") === 0; }).map(function (k) {
+        return kvGet(k).then(function (v) {
+          return Object.keys(v || {}).filter(function (id) { return !v[id].enviado; }).length;
+        });
+      }));
+    }).then(function (ns) { return ns.reduce(function (a, b) { return a + b; }, 0); });
+  }
+  var subindoEx = null;
+  // one file per sheet with unsent answers: respostas/exercicios/<stamp>-<rand>.json {arquivo, semana, slots}
+  function enviarExercicios() {
+    if (subindoEx) return subindoEx;
+    var c = conta();
+    if (!c) return Promise.resolve(0);
+    subindoEx = tx("kv", "readonly", function (s) { return s.getAllKeys(); }).then(function (keys) {
+      var n = 0;
+      return keys.filter(function (k) { return String(k).indexOf("ex:") === 0; }).reduce(function (p, k) {
+        return p.then(function () { return kvGet(k); }).then(function (loc) {
+          var ids = Object.keys(loc || {}).filter(function (id) { return !loc[id].enviado; });
+          if (!ids.length) return;
+          var arquivo = k.slice(3), slots = {};
+          ids.forEach(function (id) { slots[id] = { texto: loc[id].texto, base: loc[id].base }; });
+          var body = { dispositivo: "iphone", quando: Logic.localNow(), arquivo: arquivo, slots: slots };
+          var nome = stamp(new Date()) + "-" + rand(6) + ".json";
+          return put(c, "respostas/exercicios/" + nome, b64(JSON.stringify(body)), "exercicios iphone " + nome).then(function () {
+            return kvGet(k).then(function (now) {   // mark only what was sent and not edited meanwhile
+              ids.forEach(function (id) { if (now[id] && now[id].texto === slots[id].texto) now[id].enviado = true; });
+              n += ids.length;
+              return kvPut(k, now);
+            });
+          });
+        });
+      }, Promise.resolve()).then(function () { return n; });
+    }).then(function (n) { subindoEx = null; return n; }, function (e) { subindoEx = null; throw e; });
+    return subindoEx;
   }
 
   /* ---------- Fala 4/3/2 sessions: kept in kv "fala:<id>" until uploaded ----------
@@ -232,11 +293,11 @@
     return root.fetch(url(c, "deck/" + DECKS[nome]), {
       headers: headers(c, { Accept: "application/vnd.github.raw+json" }), cache: "no-store"
     }).then(function (r) {
-      if (opcional && r.status === 404) return { cards: [], temas: [], eventos_incluidos: [], vazio: true };   // not exported yet
+      if (opcional && r.status === 404) return { cards: [], temas: [], folhas: [], partes: [], eventos_incluidos: [], vazio: true };   // not exported yet
       if (!r.ok) throw fail(r);
       return r.json();
     }).then(function (j) {
-      if (!j || !Array.isArray(nome === "fala" ? j.temas : j.cards)) throw new SyncError("formato", "Arquivo " + DECKS[nome] + " em formato inesperado.");
+      if (!j || !Array.isArray(j[EXTRA[nome] || "cards"])) throw new SyncError("formato", "Arquivo " + DECKS[nome] + " em formato inesperado.");
       return j;
     }, function (e) { throw net(e); });
   }
@@ -294,7 +355,7 @@
     var c = cOverride || conta();
     if (!c) return Promise.reject(new SyncError("conta", "Configure a conta do GitHub primeiro."));
     return Promise.all([baixarDeck(c, "erros"), baixarDeck(c, "vocab"), baixarDeck(c, "sombra", true),
-      baixarDeck(c, "fala", true)]).then(function (ds) {
+      baixarDeck(c, "fala", true), baixarDeck(c, "exercicios", true), baixarDeck(c, "semana", true)]).then(function (ds) {
       var incl = new Set((ds[0].eventos_incluidos || []).concat(ds[1].eventos_incluidos || [], ds[2].eventos_incluidos || []));
       var gerado = (ds[0].gerado_em || ds[1].gerado_em || Logic.localNow()).slice(0, 10);
       var limite = Logic.addDays(gerado, -KEEP_SENT_DAYS);
@@ -310,6 +371,8 @@
             t.objectStore("kv").put(ds[1], "deck:vocab");
             t.objectStore("kv").put(ds[2], "deck:sombra");
             t.objectStore("kv").put(ds[3], "deck:fala");
+            t.objectStore("kv").put(ds[4], "deck:exercicios");
+            t.objectStore("kv").put(ds[5], "deck:semana");
             drop.forEach(function (e) { t.objectStore("eventos").delete(e.id); });
             t.oncomplete = function () { ok(); };
             t.onerror = function () { failT(t.error); };
@@ -328,6 +391,7 @@
     decks: decks, eventos: eventos, pendentes: pendentes, addEvento: addEvento,
     enviar: enviar, baixar: baixar, SyncError: SyncError,
     audioOk: audioOk, audioBlob: audioBlob, baixarAudios: baixarAudios,
-    falaGuardar: falaGuardar, falasPendentes: falasPendentes, enviarFalas: enviarFalas
+    falaGuardar: falaGuardar, falasPendentes: falasPendentes, enviarFalas: enviarFalas,
+    exGet: exGet, exPut: exPut, exLimpar: exLimpar, exPendentes: exPendentes, enviarExercicios: enviarExercicios
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

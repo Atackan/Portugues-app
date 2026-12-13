@@ -11,7 +11,8 @@
     replay: null,
     audioOk: new Set(), audioProg: null,   // shadowing clips stored on this device; download progress [done, total]
     sb: null,                              // shadowing card state (see sombraReset)
-    fala: null, falaPend: 0                // Fala 4/3/2 session (see falaStart); sessions waiting to be uploaded
+    fala: null, falaPend: 0,               // Fala 4/3/2 session (see falaStart); sessions waiting to be uploaded
+    ex: null, exPend: 0                    // open exercise sheet (see exAbrir); exercise answers waiting to be uploaded
   };
   window.__treino = st;                 // read-only view for debugging and tests (does nothing by itself)
 
@@ -75,9 +76,7 @@
       st.cards.sombra = rp.sombra;
       st.replay = { applied: rp.applied, skipped: rp.skipped, included: rp.included };
       st.pend = r[1].filter(function (e) { return !e.enviado; }).length;
-      return Promise.all([S.audioOk(r[0].sombra), S.falasPendentes()]).then(function (x) {
-        st.audioOk = x[0]; st.falaPend = x[1].length;
-      });
+      return Promise.all([S.audioOk(r[0].sombra), extraPend()]).then(function (x) { st.audioOk = x[0]; });
     });
   }
   function counts() {
@@ -93,12 +92,19 @@
     return S.enviar().then(function (r) {
       return S.pendentes().then(function (p) { st.pend = p.length; return r; });
     }).then(function (r) {
-      // a Fala that fails to upload stays on the device; it must not block the decks
-      return S.enviarFalas().then(function () { return r; }, function () { return r; });
+      // a Fala or exercise answers that fail to upload stay on the device; they must not block the decks
+      return S.enviarFalas().catch(function () {}).then(function () {
+        return S.enviarExercicios().catch(function () {});
+      }).then(function () { return r; });
     }).then(function (r) {
-      return S.falasPendentes().then(function (k) { st.falaPend = k.length; return r; });
+      return extraPend().then(function () { return r; });
     }, function (e) {
-      return S.falasPendentes().then(function (k) { st.falaPend = k.length; throw e; });
+      return extraPend().then(function () { throw e; });
+    });
+  }
+  function extraPend() {
+    return Promise.all([S.falasPendentes(), S.exPendentes()]).then(function (x) {
+      st.falaPend = x[0].length; st.exPend = x[1];
     });
   }
   function syncAll(quiet) {             // upload first, then download the decks
@@ -212,12 +218,25 @@
       return '<button class="deck" data-act="fala"' + (n ? "" : " disabled") + '><div class="name">Fala 4/3/2</div>' +
         '<div class="meta">' + meta + '</div><span class="go" aria-hidden="true">&rsaquo;</span></button>';
     }
+    function exBtn() {
+      var f = folhas()[0];
+      var meta = !f ? "Ainda sem folhas" : esc(f.titulo.replace(/^📝\s*Exercícios\s*·\s*Semana\s*/, "")) +
+        (st.exPend ? "<br><b>" + plural(st.exPend, "resposta por enviar", "respostas por enviar") + "</b>" : "");
+      return '<button class="deck small" data-act="exlista"' + (f ? "" : " disabled") + '><div class="name">📝 Exercícios</div>' +
+        '<div class="meta">' + meta + "</div></button>";
+    }
+    function semanaBtn() {
+      var s = st.decks.semana, ok = s && s.partes && s.partes.length;
+      return '<button class="deck small" data-act="semana"' + (ok ? "" : " disabled") + '><div class="name">📅 Semana</div>' +
+        '<div class="meta">' + (ok ? "Post-it, missão, plano" : "Ainda sem nota") + "</div></button>";
+    }
     var last = S.ultimaSync();
     var pend = st.pend === 0 ? "Nenhuma resposta por enviar" : plural(st.pend, "resposta por enviar", "respostas por enviar");
     var line = pend + " · " + (last ? 'última sincronização <span class="nowrap">' + stampHuman(last) + "</span>" : "ainda sem sincronização");
     render(
       '<div class="hello"><div class="eyebrow">Treino de hoje</div><h1>' + hi + "<br>Uns minutinhos?</h1></div>" +
       '<nav class="decks">' + deckBtn("erros") + deckBtn("vocab") + deckBtn("sombra") + falaBtn() + "</nav>" +
+      '<nav class="pair">' + exBtn() + semanaBtn() + "</nav>" +
       '<p class="sync"><span class="dot' + (st.pend ? " wait" : "") + '"></span><span>' + line +
       (st.syncMsg ? '<br><span class="' + (st.syncErr ? "err" : "") + '">' + esc(st.syncMsg) + "</span>" : "") + "</span></p>" +
       '<div class="actions">' +
@@ -783,6 +802,257 @@
     }
   }
 
+  /* ---------- Exercícios (weekly sheets) ----------
+     The page is rendered once; typing, revealing answers and the stopwatch change the DOM in place, so the textarea
+     keeps its focus and the page keeps its scroll position. Answers autosave on this device and go to the laptop
+     with "Enviar respostas" (and with every sync); telemovel.py writes them under the ✍️ in the sheet. */
+  var exSaveT = null, swatch = { t0: 0, acc: 0, run: false, timer: null, bloco: null };
+  function folhas() { return (st.decks.exercicios && st.decks.exercicios.folhas) || []; }
+  function slotTexto(p) { return p.prefixo ? p.prefixo + "\n" + p.resposta : p.resposta; }
+  function exAbrir(i) {
+    var f = folhas()[i];
+    if (!f) return;
+    S.exLimpar(f).then(function (loc) {
+      st.ex = { i: i, folha: f, loc: loc, msg: "", rec: null, take: null, recBloco: null };
+      renderEx();
+    });
+  }
+  function exContagem(f, loc) {
+    var total = 0, feitas = 0;
+    f.blocos.forEach(function (b) {
+      b.partes.forEach(function (p) {
+        if (p.tipo !== "slot") return;
+        total++;
+        var txt = loc && loc[p.id] ? loc[p.id].texto : slotTexto(p);
+        var limpo = String(txt || "").replace(p.prefixo || "", "").replace(/^\s*\d+\.\s*$/gm, "").trim();
+        if (limpo || p.correcao) feitas++;
+      });
+    });
+    return { total: total, feitas: feitas };
+  }
+  function renderExLista() {
+    st.screen = "exlista";
+    var fs = folhas();
+    render('<div class="bar"><button class="quiet" data-act="home">Voltar</button><span class="quiet right">Exercícios</span></div>' +
+      '<div class="hello" style="margin-top:20px"><div class="eyebrow">Folhas da semana</div><h1>Exercícios</h1></div>' +
+      '<nav class="decks">' + fs.map(function (f, i) {
+        var corr = f.blocos.some(function (b) { return b.partes.some(function (p) { return p.correcao; }); });
+        return '<button class="deck small" data-act="ex-abrir" data-i="' + i + '"><div class="name">' + esc(f.titulo.replace(/^📝\s*Exercícios\s*·\s*/, "")) +
+          '</div><div class="meta">' + f.blocos.length + " blocos" + (corr ? " · ✅ corrigida" : "") + (i === 0 ? " · <b>a mais nova</b>" : "") +
+          '</div><span class="go" aria-hidden="true">&rsaquo;</span></button>';
+      }).join("") + "</nav>");
+  }
+  function renderEx() {
+    st.screen = "ex";
+    var e = st.ex, f = e.folha;
+    var html = '<div class="bar sticky"><button class="quiet" data-act="ex-voltar">Voltar</button>' +
+      '<span class="count" id="ex-count"></span><span class="quiet right">Exercícios</span></div>' +
+      '<article class="sheet"><h1 class="sheet-t">' + esc(f.titulo.replace(/^📝\s*/, "")) + "</h1>" +
+      (f.intro ? '<details class="md-det intro"><summary>Como fazer</summary>' + Md.render(f.intro) + "</details>" : "");
+    f.blocos.forEach(function (b) {
+      html += '<section class="bloco" id="' + b.id + '"><h2>' + Md.inline(b.titulo) + "</h2>";
+      if (b.oral) {
+        html += '<div class="sw" data-b="' + b.id + '"><span class="sw-t" id="sw-' + b.id + '">0,0 s</span>' +
+          '<button class="chip" data-act="sw-go" data-b="' + b.id + '">▶&#xFE0E; Cronômetro</button>' +
+          '<button class="chip" data-act="sw-zero" data-b="' + b.id + '">Zerar</button></div>';
+      }
+      if (b.gravar) {
+        html += '<div class="sw rec-row" id="rec-' + b.id + '"></div>';
+      }
+      b.partes.forEach(function (p) {
+        if (p.tipo === "md") html += '<div class="md">' + Md.render(p.md) + "</div>";
+        else if (p.tipo === "respostas") {
+          html += '<div class="resp"><button class="link" data-act="ex-ver" data-id="' + b.id + '">👀 ' + esc(p.resumo || "Respostas") +
+            '</button><div class="md resp-md" hidden>' + Md.render(p.md) + "</div></div>";
+        } else {
+          var loc = e.loc[p.id], val = loc ? loc.texto : slotTexto(p);
+          if (p.correcao) {
+            html += '<div class="slot done"><div class="slot-l">✍️ A sua resposta</div><div class="md">' + Md.render(slotTexto(p) || "—") + "</div>" +
+              '<div class="md">' + Md.render(p.correcao) + "</div></div>";
+          } else {
+            html += '<div class="slot"><div class="slot-l">✍️ A sua resposta' + (loc && !loc.enviado ? ' <span class="pend">· por enviar</span>' : "") + "</div>" +
+              '<textarea data-slot="' + p.id + '" rows="' + Math.max(2, String(val || "").split("\n").length + 1) +
+              '" autocapitalize="sentences" spellcheck="false">' + esc(val || "") + "</textarea></div>";
+          }
+        }
+      });
+      html += "</section>";
+    });
+    if (f.fim) html += '<section class="bloco">' + Md.render(f.fim) + "</section>";
+    html += "</article>";
+    render(html + '<footer class="stack ex-foot"><p class="msg" id="ex-msg"></p>' +
+      '<button class="primary" data-act="ex-enviar" id="ex-enviar">Enviar respostas</button></footer>', "sheetmode");
+    f.blocos.forEach(function (b) { if (b.gravar) exRecRender(b.id); });
+    exStatus();
+    if (swatch.run && swatch.bloco) swRender();
+  }
+  function exStatus() {
+    var e = st.ex;
+    if (!e || st.screen !== "ex") return;
+    var c = exContagem(e.folha, e.loc), pend = Object.keys(e.loc).filter(function (id) { return !e.loc[id].enviado; }).length;
+    var cnt = document.getElementById("ex-count"), b = document.getElementById("ex-enviar"), m = document.getElementById("ex-msg");
+    if (cnt) cnt.textContent = c.feitas + " / " + c.total;
+    if (b) { b.disabled = !pend || st.busy; b.textContent = pend ? "Enviar respostas (" + pend + ")" : "Tudo enviado ✓"; }
+    if (m) { m.textContent = e.msg || ""; m.className = "msg" + (e.err ? " err" : ""); }
+  }
+  function exInput(ta) {
+    var e = st.ex, id = ta.getAttribute("data-slot"), p = null;
+    e.folha.blocos.forEach(function (b) { b.partes.forEach(function (x) { if (x.id === id) p = x; }); });
+    if (!p) return;
+    var prev = e.loc[id];
+    e.loc[id] = { texto: ta.value, base: prev ? prev.base : slotTexto(p), enviado: false };
+    ta.rows = Math.max(2, ta.value.split("\n").length + 1);
+    var lab = ta.parentNode.querySelector(".slot-l");
+    if (lab && !lab.querySelector(".pend")) lab.insertAdjacentHTML("beforeend", ' <span class="pend">· por enviar</span>');
+    e.msg = ""; e.err = false;
+    exStatus();
+    clearTimeout(exSaveT);
+    var arq = e.folha.arquivo, snap = e.loc;
+    exSaveT = setTimeout(function () { S.exPut(arq, snap); }, 400);
+  }
+  function exEnviar() {
+    var e = st.ex;
+    clearTimeout(exSaveT);
+    e.msg = "Enviando…"; e.err = false; st.busy = true; exStatus();
+    S.exPut(e.folha.arquivo, e.loc).then(function () { return S.enviarExercicios(); }).then(function (n) {
+      return S.exGet(e.folha.arquivo).then(function (loc) {
+        Object.keys(loc).forEach(function (id) { if (e.loc[id] && e.loc[id].texto === loc[id].texto) e.loc[id].enviado = loc[id].enviado; });
+        e.msg = n ? "✓ Enviado. No laptop, depois do telemovel.py, peça \"corrige os exercícios\"." : "Nada para enviar.";
+      });
+    }, function (err) {
+      e.msg = (err && err.message ? err.message : "Falhou.") + " As respostas ficam guardadas neste iPhone."; e.err = true;
+    }).then(function () {
+      st.busy = false;
+      document.querySelectorAll(".slot .pend").forEach(function (el) {
+        var id = el.closest(".slot").querySelector("textarea");
+        if (id && e.loc[id.getAttribute("data-slot")] && e.loc[id.getAttribute("data-slot")].enviado) el.remove();
+      });
+      exStatus();
+    });
+  }
+  // stopwatch (one at a time) for the oral blocks
+  function swRender() {
+    var el = document.getElementById("sw-" + swatch.bloco);
+    if (!el) return;
+    var s = (swatch.acc + (swatch.run ? Date.now() - swatch.t0 : 0)) / 1000;
+    el.textContent = s.toFixed(1).replace(".", ",") + " s";
+    var btn = document.querySelector('[data-act="sw-go"][data-b="' + swatch.bloco + '"]');
+    if (btn) { btn.innerHTML = swatch.run ? "■&#xFE0E; Parar" : "▶&#xFE0E; Continuar"; btn.classList.toggle("on", swatch.run); }
+  }
+  function swGo(b) {
+    if (swatch.bloco !== b) { swZero(swatch.bloco); swatch.bloco = b; swatch.acc = 0; }
+    if (swatch.run) { swatch.acc += Date.now() - swatch.t0; swatch.run = false; clearInterval(swatch.timer); }
+    else { swatch.t0 = Date.now(); swatch.run = true; swatch.timer = setInterval(swRender, 100); }
+    swRender();
+  }
+  function swZero(b) {
+    if (!b) return;
+    if (swatch.bloco === b) { clearInterval(swatch.timer); swatch.run = false; swatch.acc = 0; }
+    var el = document.getElementById("sw-" + b), btn = document.querySelector('[data-act="sw-go"][data-b="' + b + '"]');
+    if (el) el.textContent = "0,0 s";
+    if (btn) { btn.innerHTML = "▶&#xFE0E; Cronômetro"; btn.classList.remove("on"); }
+  }
+  // recorder for the recorded-monologue block: the take goes to the laptop as a reconto
+  function exRecRender(b) {
+    var e = st.ex, el = document.getElementById("rec-" + b);
+    if (!el) return;
+    var mineB = e.recBloco === b;
+    el.innerHTML = mineB && e.rec
+      ? '<button class="chip rec-on" data-act="exr-stop" data-b="' + b + '">● Gravando… toque para parar</button>'
+      : '<button class="chip" data-act="exr-start" data-b="' + b + '">🎙 ' + (mineB && e.take ? "Gravar de novo" : "Gravar") + "</button>" +
+        (mineB && e.take ? '<button class="chip" data-act="exr-ouvir" data-b="' + b + '">▶&#xFE0E; Ouvir</button>' +
+          '<button class="chip on" data-act="exr-enviar" data-b="' + b + '">Mandar como reconto</button>' : "") +
+        (mineB && e.recMsg ? '<span class="rec-msg">' + esc(e.recMsg) + "</span>" : "");
+  }
+  function exRecStart(b) {
+    var e = st.ex;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      e.recBloco = b; e.recMsg = "Gravar não funciona neste navegador."; exRecRender(b); return;
+    }
+    stopAudio();
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      var type = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].filter(function (t) {
+        return MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t);
+      })[0];
+      var mr = type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream), chunks = [];
+      e.rec = { mr: mr, stream: stream }; e.recBloco = b; e.recMsg = ""; e.t0 = Date.now();
+      mr.ondataavailable = function (ev) { if (ev.data && ev.data.size) chunks.push(ev.data); };
+      mr.onstop = function () {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        var mime = mr.mimeType || type || "audio/mp4";
+        e.take = chunks.length ? { blob: new Blob(chunks, { type: mime }), ext: /webm/.test(mime) ? "webm" : "m4a",
+          secs: Math.round((Date.now() - e.t0) / 1000) } : null;
+        e.rec = null;
+        exRecRender(b);
+      };
+      mr.start(1000);
+      exRecRender(b);
+    }, function () { e.recBloco = b; e.recMsg = "Sem acesso ao microfone."; exRecRender(b); });
+  }
+  function exRecEnviar(b) {
+    var e = st.ex, bloco = e.folha.blocos.filter(function (x) { return x.id === b; })[0];
+    if (!e.take) return;
+    e.recMsg = "Enviando…"; exRecRender(b);
+    var take = e.take;
+    take.blob.arrayBuffer().then(function (buf) {
+      return S.falaGuardar({ id: L.uuid(), meta: { quando: L.localNow(), tipo: "reconto", modo: "reconto",
+        tema: e.folha.titulo + " · " + (bloco ? bloco.titulo : ""), rodadas: [{ n: 1, segundos: take.secs, gravada: true }],
+        dispositivo: "iphone" }, takes: [{ r: 1, ext: take.ext, bytes: buf }] });
+    }).then(function () { return S.enviarFalas(); }).then(function () {
+      e.take = null; e.recMsg = "✓ Enviado: no laptop vira reconto_" + L.localToday() + " (peça \"analisa o reconto\").";
+    }, function (err) {
+      e.take = null; e.recMsg = (err && err.message ? err.message : "Falhou.") + " Fica guardado e vai na próxima sincronização.";
+    }).then(function () {
+      return S.falasPendentes().then(function (k) { st.falaPend = k.length; });
+    }).then(function () { exRecRender(b); });
+  }
+  function exSair() {
+    var e = st.ex;
+    clearTimeout(exSaveT);
+    clearInterval(swatch.timer); swatch.run = false; swatch.bloco = null; swatch.acc = 0;
+    if (e && e.rec) { try { e.rec.mr.stop(); } catch (x) { e.rec.stream.getTracks().forEach(function (t) { t.stop(); }); } }
+    stopAudio();
+    var save = e ? S.exPut(e.folha.arquivo, e.loc) : Promise.resolve();
+    st.ex = null;
+    save.then(function () { return S.exPendentes(); }).then(function (n) { st.exPend = n; renderExLista(); });
+  }
+  function exAct(act, b) {
+    var e = st.ex;
+    if (act === "ex-abrir") exAbrir(+b.getAttribute("data-i"));
+    else if (!e) return;
+    else if (act === "ex-voltar") exSair();
+    else if (act === "ex-ver") {
+      var md = b.parentNode.querySelector(".resp-md");
+      md.hidden = !md.hidden;
+      b.classList.toggle("soft", !md.hidden);
+    }
+    else if (act === "ex-enviar") exEnviar();
+    else if (act === "sw-go") swGo(b.getAttribute("data-b"));
+    else if (act === "sw-zero") swZero(b.getAttribute("data-b"));
+    else if (act === "exr-start") exRecStart(b.getAttribute("data-b"));
+    else if (act === "exr-stop") { try { e.rec.mr.stop(); } catch (x) { /* already stopped */ } }
+    else if (act === "exr-ouvir") {
+      if (!e.take) return;
+      stopAudio();
+      if (mine.src) URL.revokeObjectURL(mine.src);
+      mine.src = URL.createObjectURL(e.take.blob); mine.play().catch(function () {});
+    }
+    else if (act === "exr-enviar") exRecEnviar(b.getAttribute("data-b"));
+  }
+
+  /* ---------- Semana (read-only) ---------- */
+  function renderSemana() {
+    st.screen = "semana";
+    var s = st.decks.semana || { partes: [] };
+    var html = '<div class="bar sticky"><button class="quiet" data-act="home">Voltar</button><span class="quiet right">Semana</span></div>' +
+      '<article class="sheet"><div class="eyebrow" style="margin-top:14px">Nota da semana</div><h1 class="sheet-t">' + esc(s.semana || "") + "</h1>";
+    (s.partes || []).forEach(function (p, i) {
+      html += '<details class="md-det part"' + (i < 2 ? " open" : "") + "><summary>" + esc(p.titulo) + "</summary>" + Md.render(p.md) + "</details>";
+    });
+    if (s.plano) html += '<details class="md-det part"><summary>📅 Plano semanal</summary>' + Md.render(s.plano) + "</details>";
+    render(html + "</article>", "sheetmode");
+  }
+
   /* ---------- actions ---------- */
   function start(deck) {
     if (!st.decks.erros || !st.decks.vocab) return;
@@ -879,7 +1149,13 @@
     else if (act === "setup") renderSetup();
     else if (act.indexOf("sb-") === 0) sombraAct(act, b);
     else if (act === "fala") { if (st.decks.fala) falaStart(); }
+    else if (act === "exlista") renderExLista();
+    else if (act === "semana") renderSemana();
+    else if (/^(ex|sw|exr)-/.test(act)) exAct(act, b);
     else if (act.indexOf("fl-") === 0) falaAct(act, b);
+  });
+  main.addEventListener("input", function (ev) {
+    if (ev.target.matches && ev.target.matches("textarea[data-slot]") && st.ex) exInput(ev.target);
   });
   main.addEventListener("change", function (ev) {
     if (ev.target.id === "fl-enviar" && st.fala) st.fala.enviar = ev.target.checked;
@@ -899,8 +1175,12 @@
     else if (k === "q" || k === "escape") finish();
   });
   document.addEventListener("visibilitychange", function () {  // back in the app: send what is waiting
-    if (document.visibilityState === "hidden") { stopAudio(); if (st.sb && st.sb.recording) stopRec(); }
-    if (document.visibilityState === "visible" && S.conta() && !st.session && !st.busy && st.pend) {
+    if (document.visibilityState === "hidden") {
+      stopAudio();
+      if (st.sb && st.sb.recording) stopRec();
+      if (st.ex) { clearTimeout(exSaveT); S.exPut(st.ex.folha.arquivo, st.ex.loc); }   // never lose typed answers
+    }
+    if (document.visibilityState === "visible" && S.conta() && !st.session && !st.ex && !st.busy && st.pend) {
       sendNow();
     }
   });

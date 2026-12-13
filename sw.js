@@ -1,8 +1,8 @@
 /* Treino service worker: cache-first app shell, network only for everything else (GitHub API).
    Bump VERSION whenever an app file changes, so phones pick up the new version. */
-var VERSION = "treino-v3";
+var VERSION = "treino-v4";
 var SHELL = [
-  "./", "index.html", "style.css", "logic.js", "sync.js", "app.js", "manifest.webmanifest",
+  "./", "index.html", "style.css", "logic.js", "sync.js", "md.js", "app.js", "manifest.webmanifest",
   "icon-192.png", "icon-512.png", "apple-touch-icon.png"
 ];
 

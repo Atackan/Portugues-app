@@ -208,6 +208,60 @@ h1 {
 .check { display: flex; gap: 10px; align-items: flex-start; margin-top: 26px; font-size: 14.5px; color: var(--ink-soft); line-height: 1.45; }
 .check input { width: 20px; height: 20px; margin-top: 1px; accent-color: var(--accent); flex: none; }
 
+/* home: the two smaller tiles side by side */
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 16px; }
+.deck.small { min-height: 0; padding: 16px 16px 15px; border-radius: 16px; }
+.deck.small .name { font-size: 18px; }
+.deck.small .meta { font-size: 13.5px; }
+.decks .deck.small { padding-right: 64px; }
+
+/* sheet pages (Exercícios, Semana) */
+.app.sheetmode { padding-top: 0; }
+.bar.sticky {
+  position: sticky; top: 0; z-index: 5; background: var(--bg); margin: 0 -22px; padding: calc(env(safe-area-inset-top, 0px) + 6px) 22px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.sheet { padding-bottom: 20px; font-size: 16px; line-height: 1.5; }
+.sheet-t { font-size: 27px; margin: 16px 0 6px; }
+.bloco { margin-top: 22px; padding: 18px 18px 16px; background: var(--paper); border: 1px solid var(--line); border-radius: 18px; }
+.bloco h2 { font-family: var(--serif); font-weight: 400; font-size: 21px; line-height: 1.25; margin-bottom: 8px; }
+.md p, .md ul, .md ol, .md blockquote, .md .md-tw, .md .md-callout, .sheet > details p { margin-top: 10px; }
+.md ul, .md ol, .sheet details ul, .sheet details ol { padding-left: 22px; }
+.md li + li, .sheet details li + li { margin-top: 3px; }
+.md h3, .md h4, .md h5, .sheet details h3, .sheet details h4, .sheet details h5 { font-size: 16px; font-weight: 600; margin-top: 16px; }
+.sheet blockquote { border-left: 3px solid var(--accent-tint-2); padding: 2px 0 2px 12px; color: var(--ink); }
+.sheet blockquote > :first-child, .md-callout > .md-ct + * { margin-top: 0; }
+.sheet hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
+.sheet code { font-size: 13.5px; background: var(--accent-tint); padding: 1px 4px; border-radius: 5px; }
+.md-tw { overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: 10px; }
+.sheet table { border-collapse: collapse; font-size: 14px; min-width: 100%; }
+.sheet th, .sheet td { border: 1px solid var(--line); padding: 5px 7px; text-align: left; vertical-align: top; }
+.sheet th { background: var(--accent-tint); font-weight: 600; }
+.md-callout { border: 1px solid var(--accent-tint-2); background: var(--accent-tint); border-radius: 12px; padding: 10px 12px; margin-top: 10px; }
+.md-callout .md-ct { font-weight: 600; color: var(--accent); }
+.md-callout p { margin-top: 6px; }
+.md-det { margin-top: 12px; }
+.md-det > summary { cursor: pointer; color: var(--accent); font-weight: 600; min-height: 36px; display: flex; align-items: center; }
+.md-det.part { background: var(--paper); border: 1px solid var(--line); border-radius: 16px; padding: 4px 16px 14px; margin-top: 14px; }
+.md-det.part > summary { font-family: var(--serif); font-weight: 400; font-size: 19px; color: var(--ink); min-height: 48px; }
+.md-det.intro { font-size: 14.5px; color: var(--ink-soft); }
+.slot { margin-top: 14px; }
+.slot-l { font-size: 12.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-faint); margin-bottom: 6px; }
+.slot-l .pend { text-transform: none; letter-spacing: 0; color: var(--warn); }
+.slot textarea {
+  width: 100%; font: inherit; font-size: 16px; line-height: 1.45; color: var(--ink); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; resize: vertical; -webkit-appearance: none; appearance: none;
+}
+.slot textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-tint); }
+.slot.done > .md:first-of-type { background: var(--bg); border-radius: 12px; padding: 2px 12px 10px; }
+.resp { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 6px; }
+.resp .link { padding: 0; }
+.sw { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 4px 0 6px; }
+.sw-t { font-family: var(--serif); font-size: 24px; font-variant-numeric: tabular-nums; min-width: 84px; }
+.rec-msg { font-size: 13.5px; color: var(--ink-soft); flex-basis: 100%; }
+.ex-foot { position: sticky; bottom: 0; background: var(--bg); padding-top: 8px; margin: 0 -22px; padding-left: 22px; padding-right: 22px; }
+.ex-foot .msg { margin-top: 0; min-height: 0; font-size: 13.5px; }
+
 /* buttons */
 .primary {
   display: flex; align-items: center; justify-content: center; min-height: 54px; width: 100%;
