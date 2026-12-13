@@ -6,7 +6,7 @@
 
   var K = { conta: "treino.conta", ajustes: "treino.ajustes", api: "treino.api", sync: "treino.ultimaSync" };
   var GITHUB = "https://api.github.com";
-  var DECKS = { erros: "flashcards.json", vocab: "vocab.json", sombra: "sombra.json" };
+  var DECKS = { erros: "flashcards.json", vocab: "vocab.json", sombra: "sombra.json", fala: "fala.json" };
   var AJUSTES = { nErros: 15, nVocab: 20, novas: 6, antigas: 2, nSombra: 8, novasSombra: 3 };
   var KEEP_SENT_DAYS = 90;              // telemovel.py lists merged ids for 90 days (JANELA)
 
@@ -64,9 +64,63 @@
   function eventos() { return tx("eventos", "readonly", function (s) { return s.getAll(); }); }
 
   function decks() {
-    return Promise.all([kvGet("deck:erros"), kvGet("deck:vocab"), kvGet("deck:sombra")]).then(function (r) {
-      return { erros: r[0] || null, vocab: r[1] || null, sombra: r[2] || null };
+    return Promise.all([kvGet("deck:erros"), kvGet("deck:vocab"), kvGet("deck:sombra"), kvGet("deck:fala")]).then(function (r) {
+      return { erros: r[0] || null, vocab: r[1] || null, sombra: r[2] || null, fala: r[3] || null };
     });
+  }
+
+  /* ---------- Fala 4/3/2 sessions: kept in kv "fala:<id>" until uploaded ----------
+     {id, meta: {...}, takes: [{r: 1|3, ext, bytes: ArrayBuffer}]} → respostas/fala/<stamp>-<rand>_r1.<ext>, _r3.<ext>,
+     then <stamp>-<rand>.json last (the laptop takes a session in only when its JSON is there). */
+  function falaGuardar(rec) { return kvPut("fala:" + rec.id, rec); }
+  function falasPendentes() {
+    return tx("kv", "readonly", function (s) { return s.getAllKeys(); }).then(function (keys) {
+      return keys.filter(function (k) { return String(k).indexOf("fala:") === 0; });
+    });
+  }
+  function b64bytes(buf) {
+    var bytes = new Uint8Array(buf), bin = "", CH = 0x8000;
+    for (var i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+    return root.btoa(bin);
+  }
+  function put(c, path, b64content, msg) {
+    return root.fetch(url(c, path), {
+      method: "PUT", cache: "no-store",
+      headers: headers(c, { Accept: "application/vnd.github+json", "Content-Type": "application/json" }),
+      body: JSON.stringify({ message: msg, content: b64content })
+    }).then(function (r) {
+      // 422 = the file is already there: a retry after a half-finished upload (names are unique per session)
+      if (!r.ok && r.status !== 422) throw fail(r);
+    }, function (e) { throw net(e); });
+  }
+  var subindoFala = null;
+  function enviarFalas() {
+    if (subindoFala) return subindoFala;
+    var c = conta();
+    if (!c) return Promise.resolve(0);
+    subindoFala = falasPendentes().then(function (keys) {
+      var n = 0;
+      return keys.reduce(function (p, k) {
+        return p.then(function () { return kvGet(k); }).then(function (rec) {
+          if (!rec) return;
+          var base = "respostas/fala/" + (rec.nome || (stamp(new Date()) + "-" + rand(6)));
+          var chain = rec.nome ? Promise.resolve() : kvPut(k, Object.assign(rec, { nome: base.split("/").pop() }));
+          (rec.takes || []).forEach(function (t) {
+            chain = chain.then(function () {
+              return put(c, base + "_r" + t.r + "." + t.ext, b64bytes(t.bytes), "fala iphone " + base.split("/").pop() + " r" + t.r);
+            });
+          });
+          return chain.then(function () {
+            var meta = Object.assign({}, rec.meta, { gravacoes: (rec.takes || []).map(function (t) { return "r" + t.r + "." + t.ext; }) });
+            return put(c, base + ".json", b64(JSON.stringify(meta)), "fala iphone " + base.split("/").pop());
+          }).then(function () {
+            n++;
+            return tx("kv", "readwrite", function (s) { s.delete(k); });
+          });
+        });
+      }, Promise.resolve()).then(function () { return n; });
+    }).then(function (n) { subindoFala = null; return n; }, function (e) { subindoFala = null; throw e; });
+    return subindoFala;
   }
 
   /* ---------- shadowing audio ----------
@@ -178,11 +232,11 @@
     return root.fetch(url(c, "deck/" + DECKS[nome]), {
       headers: headers(c, { Accept: "application/vnd.github.raw+json" }), cache: "no-store"
     }).then(function (r) {
-      if (opcional && r.status === 404) return { cards: [], eventos_incluidos: [], vazio: true };   // not exported yet
+      if (opcional && r.status === 404) return { cards: [], temas: [], eventos_incluidos: [], vazio: true };   // not exported yet
       if (!r.ok) throw fail(r);
       return r.json();
     }).then(function (j) {
-      if (!j || !Array.isArray(j.cards)) throw new SyncError("formato", "Arquivo " + DECKS[nome] + " em formato inesperado.");
+      if (!j || !Array.isArray(nome === "fala" ? j.temas : j.cards)) throw new SyncError("formato", "Arquivo " + DECKS[nome] + " em formato inesperado.");
       return j;
     }, function (e) { throw net(e); });
   }
@@ -239,7 +293,8 @@
   function baixar(cOverride) {
     var c = cOverride || conta();
     if (!c) return Promise.reject(new SyncError("conta", "Configure a conta do GitHub primeiro."));
-    return Promise.all([baixarDeck(c, "erros"), baixarDeck(c, "vocab"), baixarDeck(c, "sombra", true)]).then(function (ds) {
+    return Promise.all([baixarDeck(c, "erros"), baixarDeck(c, "vocab"), baixarDeck(c, "sombra", true),
+      baixarDeck(c, "fala", true)]).then(function (ds) {
       var incl = new Set((ds[0].eventos_incluidos || []).concat(ds[1].eventos_incluidos || [], ds[2].eventos_incluidos || []));
       var gerado = (ds[0].gerado_em || ds[1].gerado_em || Logic.localNow()).slice(0, 10);
       var limite = Logic.addDays(gerado, -KEEP_SENT_DAYS);
@@ -254,6 +309,7 @@
             t.objectStore("kv").put(ds[0], "deck:erros");
             t.objectStore("kv").put(ds[1], "deck:vocab");
             t.objectStore("kv").put(ds[2], "deck:sombra");
+            t.objectStore("kv").put(ds[3], "deck:fala");
             drop.forEach(function (e) { t.objectStore("eventos").delete(e.id); });
             t.oncomplete = function () { ok(); };
             t.onerror = function () { failT(t.error); };
@@ -271,6 +327,7 @@
     ultimaSync: ultimaSync, apiFromUrl: apiFromUrl, apiBase: apiBase,
     decks: decks, eventos: eventos, pendentes: pendentes, addEvento: addEvento,
     enviar: enviar, baixar: baixar, SyncError: SyncError,
-    audioOk: audioOk, audioBlob: audioBlob, baixarAudios: baixarAudios
+    audioOk: audioOk, audioBlob: audioBlob, baixarAudios: baixarAudios,
+    falaGuardar: falaGuardar, falasPendentes: falasPendentes, enviarFalas: enviarFalas
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

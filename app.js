@@ -10,7 +10,8 @@
     session: null, flipped: false, end: null, busy: false, syncMsg: "", syncErr: false, saving: Promise.resolve(),
     replay: null,
     audioOk: new Set(), audioProg: null,   // shadowing clips stored on this device; download progress [done, total]
-    sb: null                               // shadowing card state (see sombraReset)
+    sb: null,                              // shadowing card state (see sombraReset)
+    fala: null, falaPend: 0                // Fala 4/3/2 session (see falaStart); sessions waiting to be uploaded
   };
   window.__treino = st;                 // read-only view for debugging and tests (does nothing by itself)
 
@@ -74,7 +75,9 @@
       st.cards.sombra = rp.sombra;
       st.replay = { applied: rp.applied, skipped: rp.skipped, included: rp.included };
       st.pend = r[1].filter(function (e) { return !e.enviado; }).length;
-      return S.audioOk(r[0].sombra).then(function (ok) { st.audioOk = ok; });
+      return Promise.all([S.audioOk(r[0].sombra), S.falasPendentes()]).then(function (x) {
+        st.audioOk = x[0]; st.falaPend = x[1].length;
+      });
     });
   }
   function counts() {
@@ -86,9 +89,16 @@
   }
 
   /* ---------- sync ---------- */
-  function upload() {
+  function upload() {                   // answers first, then Fala sessions waiting on this device
     return S.enviar().then(function (r) {
       return S.pendentes().then(function (p) { st.pend = p.length; return r; });
+    }).then(function (r) {
+      // a Fala that fails to upload stays on the device; it must not block the decks
+      return S.enviarFalas().then(function () { return r; }, function () { return r; });
+    }).then(function (r) {
+      return S.falasPendentes().then(function (k) { st.falaPend = k.length; return r; });
+    }, function (e) {
+      return S.falasPendentes().then(function (k) { st.falaPend = k.length; throw e; });
     });
   }
   function syncAll(quiet) {             // upload first, then download the decks
@@ -195,12 +205,19 @@
         '<div class="name">' + deckName(d) + '</div><div class="meta">' + meta + "</div>" +
         '<span class="go" aria-hidden="true">&rsaquo;</span></button>';
     }
+    function falaBtn() {
+      var n = temas().length, ult = falaStore().ultima;
+      var meta = !n ? "Ainda sem temas" : "Um tema, três rodadas · ~10 min" + (ult ? " · última: " + L.ddmm(ult) : "") +
+        (st.falaPend ? "<br><b>" + plural(st.falaPend, "fala por enviar", "falas por enviar") + "</b>" : "");
+      return '<button class="deck" data-act="fala"' + (n ? "" : " disabled") + '><div class="name">Fala 4/3/2</div>' +
+        '<div class="meta">' + meta + '</div><span class="go" aria-hidden="true">&rsaquo;</span></button>';
+    }
     var last = S.ultimaSync();
     var pend = st.pend === 0 ? "Nenhuma resposta por enviar" : plural(st.pend, "resposta por enviar", "respostas por enviar");
     var line = pend + " · " + (last ? 'última sincronização <span class="nowrap">' + stampHuman(last) + "</span>" : "ainda sem sincronização");
     render(
       '<div class="hello"><div class="eyebrow">Treino de hoje</div><h1>' + hi + "<br>Uns minutinhos?</h1></div>" +
-      '<nav class="decks">' + deckBtn("erros") + deckBtn("vocab") + deckBtn("sombra") + "</nav>" +
+      '<nav class="decks">' + deckBtn("erros") + deckBtn("vocab") + deckBtn("sombra") + falaBtn() + "</nav>" +
       '<p class="sync"><span class="dot' + (st.pend ? " wait" : "") + '"></span><span>' + line +
       (st.syncMsg ? '<br><span class="' + (st.syncErr ? "err" : "") + '">' + esc(st.syncMsg) + "</span>" : "") + "</span></p>" +
       '<div class="actions">' +
@@ -539,6 +556,233 @@
     else if (k === "q" || k === "escape") finish();
   }
 
+  /* ---------- Fala 4/3/2 ----------
+     The same topic three times with less time (Nation 1989): 4/3/2 builds fluency; 3/3/3 (same time) adds a little
+     accuracy (Thai & Boers 2016); 2/1½/1 for short days. Round 3 has a crutch-word rule. Each round can be recorded;
+     rounds 1 and 3 go to the laptop ("analisa a fala"). Phases: tema → rodada → pausa → … → contar → fim. */
+  var MODOS = { "4/3/2": [240, 180, 120], "3/3/3": [180, 180, 180], "2/1½/1": [120, 90, 60] };
+  var REGRAS = [
+    "Fale sem parar. Não precisa ser perfeito.",
+    "A mesma história, mais solta. Use as estruturas-alvo.",
+    "Zero <b>né</b> (diga <i>sabe?</i>, <i>viu?</i> ou faça uma pausa) e <b>acho que</b> no máximo 1×."
+  ];
+  var falaTick = null, wake = null, actx = null;
+  function falaStore() { try { return JSON.parse(localStorage.getItem("treino.fala")) || {}; } catch (e) { return {}; } }
+  function falaSave(v) { localStorage.setItem("treino.fala", JSON.stringify(v)); }
+  function mmss(sec) { sec = Math.max(0, Math.round(sec)); return Math.floor(sec / 60) + ":" + (sec % 60 < 10 ? "0" : "") + (sec % 60); }
+  function temas() { return (st.decks.fala && st.decks.fala.temas) || []; }
+  // the topic done longest ago (never done first), skipping `not`
+  function sugerirTema(not) {
+    var feitos = falaStore().feitos || {};
+    var ts = temas().filter(function (t) { return t.id !== not; });
+    ts.sort(function (a, b) { return (feitos[a.id] || "").localeCompare(feitos[b.id] || ""); });
+    return ts[0] || temas()[0] || null;
+  }
+  function falaStart() {
+    var fs = falaStore();
+    st.fala = { fase: "tema", tema: sugerirTema(null), modo: fs.modo === "4/3/2" ? "3/3/3" : "4/3/2", gravar: fs.gravar !== false,
+      r: 0, t0: 0, takes: [], segundos: [], tally: { ne: 0, acho: 0, muito: 0, tipo: 0 }, enviar: true, msg: "",
+      rec: null, upload: "" };
+    renderFala();
+  }
+  function beep() {
+    try {
+      actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+      var o = actx.createOscillator(), g = actx.createGain();
+      o.frequency.value = 880; g.gain.value = 0.15;
+      o.connect(g); g.connect(actx.destination);
+      o.start(); o.stop(actx.currentTime + 0.35);
+    } catch (e) { /* no sound: the screen still says it */ }
+  }
+  function falaRec(on) {                 // start or stop the recorder for the current round
+    var f = st.fala;
+    if (!on) {
+      if (f.rec) { try { f.rec.mr.stop(); } catch (e) { f.rec.stream.getTracks().forEach(function (t) { t.stop(); }); } }
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      f.gravar = false; f.msg = "Gravar não funciona neste navegador: só o cronômetro."; return;
+    }
+    var r = f.r;
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      if (st.fala !== f || f.fase !== "rodada" || f.r !== r) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+      var type = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].filter(function (t) {
+        return MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t);
+      })[0];
+      var mr = type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream), chunks = [];
+      f.rec = { mr: mr, stream: stream };
+      mr.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+      mr.onstop = function () {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        var mime = mr.mimeType || type || "audio/mp4";
+        if (chunks.length) f.takes[r] = { blob: new Blob(chunks, { type: mime }), ext: /webm/.test(mime) ? "webm" : "m4a" };
+        if (f.rec && f.rec.mr === mr) f.rec = null;
+        if (st.screen === "fala") renderFala();
+      };
+      mr.start(1000);
+      renderFala();
+    }, function () {
+      f.gravar = false; f.msg = "Sem acesso ao microfone: esta rodada vai só com o cronômetro.";
+      renderFala();
+    });
+  }
+  function falaRodada() {                // start round f.r
+    var f = st.fala;
+    f.fase = "rodada"; f.t0 = Date.now(); f.msg = "";
+    stopAudio();
+    try { if (navigator.wakeLock) navigator.wakeLock.request("screen").then(function (w) { wake = w; }, function () {}); } catch (e) { /* ok */ }
+    if (f.gravar) falaRec(true);
+    renderFala();
+    clearInterval(falaTick);
+    falaTick = setInterval(function () {
+      var left = MODOS[f.modo][f.r] - (Date.now() - f.t0) / 1000, el = document.getElementById("clock");
+      if (el) el.textContent = mmss(left);
+      if (left <= 0) { beep(); falaFimRodada(); }
+    }, 250);
+  }
+  function falaFimRodada() {
+    var f = st.fala;
+    clearInterval(falaTick); falaTick = null;
+    if (wake) { try { wake.release(); } catch (e) { /* ok */ } wake = null; }
+    f.segundos[f.r] = Math.min(MODOS[f.modo][f.r], Math.round((Date.now() - f.t0) / 1000));
+    falaRec(false);
+    if (f.r < 2) { f.fase = "pausa"; f.r++; }
+    else f.fase = f.gravar ? "contar" : "fim";
+    renderFala();
+  }
+  function falaPlay(r) {                 // play back round r (0-based)
+    var t = st.fala.takes[r];
+    if (!t) return;
+    stopAudio();
+    if (mine.src) URL.revokeObjectURL(mine.src);
+    mine.src = URL.createObjectURL(t.blob);
+    mine.playbackRate = 1;
+    mine.play().catch(function () {});
+  }
+  function falaGuardar() {
+    var f = st.fala, fs = falaStore();
+    fs.modo = f.modo; fs.gravar = f.gravar;
+    fs.feitos = fs.feitos || {}; fs.feitos[f.tema.id] = L.localNow();
+    fs.ultima = L.localToday();
+    falaSave(fs);
+    var meta = { quando: L.localNow(), tema: f.tema.tema, tema_id: f.tema.id, modo: f.modo,
+      rodadas: f.segundos.map(function (s, i) { return { n: i + 1, segundos: s, gravada: !!f.takes[i] }; }),
+      muletas: f.gravar ? f.tally : null, dispositivo: "iphone" };
+    var takes = f.enviar ? [0, 2].filter(function (i) { return f.takes[i]; }) : [];
+    f.upload = "guardando";
+    renderFala();
+    Promise.all(takes.map(function (i) { return f.takes[i].blob.arrayBuffer(); })).then(function (bufs) {
+      return S.falaGuardar({ id: L.uuid(), meta: meta,
+        takes: takes.map(function (i, j) { return { r: i + 1, ext: f.takes[i].ext, bytes: bufs[j] }; }) });
+    }).then(function () {
+      f.upload = "enviando"; renderFala();
+      return S.enviarFalas();
+    }).then(function () { f.upload = "ok"; }, function (e) {
+      f.upload = "falhou"; f.msg = (e && e.message ? e.message : "Falhou.") + " A fala fica guardada e vai na próxima sincronização.";
+    }).then(function () {
+      return S.falasPendentes().then(function (k) { st.falaPend = k.length; });
+    }).then(function () { if (st.screen === "fala") renderFala(); });
+  }
+  function falaSair() {
+    var f = st.fala;
+    clearInterval(falaTick); falaTick = null;
+    if (f) falaRec(false);
+    if (wake) { try { wake.release(); } catch (e) { /* ok */ } wake = null; }
+    stopAudio();
+    st.fala = null;
+    renderHome();
+  }
+
+  function renderFala() {
+    st.screen = "fala";
+    var f = st.fala, t = f.tema, secs = MODOS[f.modo];
+    var bar = '<div class="bar"><button class="quiet" data-act="fl-sair">' + (f.fase === "fim" && f.upload ? "Fechar" : "Parar") + "</button>" +
+      '<span class="count">' + (f.fase === "tema" || f.fase === "fim" ? "" : "Rodada " + Math.min(3, f.r + 1) + " / 3") + "</span>" +
+      '<span class="quiet right">Fala ' + esc(f.modo) + "</span></div>";
+    var guia = t ? '<p class="fala-tema">' + esc(t.tema) + "</p>" +
+      (t.perguntas.length ? '<ul class="fala-q">' + t.perguntas.map(function (q) { return "<li>" + esc(q) + "</li>"; }).join("") + "</ul>" : "") +
+      (t.alvos ? '<p class="hint">🎯 ' + rich(t.alvos) + "</p>" : "") : "";
+    var body = "", foot = "";
+    if (f.fase === "tema") {
+      body = '<article class="card"><div class="kind">🎙️ Um tema, três rodadas</div>' + guia +
+        '<div class="toggles fala-modos">' + Object.keys(MODOS).map(function (m) {
+          return '<button class="chip' + (m === f.modo ? " on" : "") + '" data-act="fl-modo" data-m="' + m + '">' + m + "</button>";
+        }).join("") + "</div>" +
+        '<div class="toggles" style="margin-top:10px"><button class="chip' + (temas().length > 1 ? "" : " hidden") + '" data-act="fl-outro">↻ Outro tema</button>' +
+        '<button class="chip' + (f.gravar ? " on" : "") + '" data-act="fl-gravar">🎙 ' + (f.gravar ? "Gravando as rodadas" : "Sem gravar") + "</button></div>" +
+        "</article>" +
+        '<p class="whisper">' + (f.modo === "3/3/3" ? "Mesmo tempo nas três: mais calma para acertar." :
+          f.modo === "4/3/2" ? "Cada rodada é mais curta: diga o mesmo, mais rápido." : "Versão curta, para dias corridos.") + "</p>";
+      foot = '<footer><button class="primary" data-act="fl-comecar"' + (t ? "" : " disabled") + ">Começar (" + mmss(secs[0]) + ")</button></footer>";
+    } else if (f.fase === "rodada") {
+      body = '<article class="card fala-run"><div class="kind">' + (f.r === 2 ? "🚫 " : "🗣️ ") + REGRAS[f.r] + "</div>" +
+        '<div class="clock" id="clock">' + mmss(secs[f.r] - (Date.now() - f.t0) / 1000) + "</div>" +
+        (f.gravar ? '<p class="recdot' + (f.rec ? " on" : "") + '">' + (f.rec ? "● gravando" : "… ligando o microfone") + "</p>" : "") +
+        guia + "</article>";
+      foot = '<footer><button class="secondary" data-act="fl-terminar">Terminar a rodada</button></footer>';
+    } else if (f.fase === "pausa") {
+      var feito = f.r - 1;
+      body = '<article class="card"><div class="kind">✅ Rodada ' + f.r + " feita · " + mmss(f.segundos[feito]) + "</div>" +
+        '<p class="fala-next">Agora: <b>' + mmss(secs[f.r]) + "</b>. " + REGRAS[f.r] + "</p>" +
+        (f.takes[feito] ? '<div class="toggles" style="margin-top:16px"><button class="chip" data-act="fl-ouvir" data-r="' + feito + '">▶&#xFE0E; Ouvir a rodada ' + f.r + "</button></div>" : "") +
+        guia + "</article>" +
+        '<p class="whisper">Respire. Conte a mesma coisa de novo, não uma história nova.</p>';
+      foot = '<footer><button class="primary" data-act="fl-proxima">Começar a rodada ' + (f.r + 1) + " (" + mmss(secs[f.r]) + ")</button></footer>";
+    } else if (f.fase === "contar") {
+      var lab = { ne: "né", acho: "acho que", muito: "muito", tipo: "tipo" };
+      body = '<article class="card"><div class="kind">🔎 Conte as muletas da rodada 3</div>' +
+        '<p class="fala-next">Ouça a rodada 3 e toque a cada vez que ouvir uma delas.</p>' +
+        (f.takes[2] ? '<div class="toggles" style="margin-top:14px"><button class="chip" data-act="fl-ouvir" data-r="2">▶&#xFE0E; Ouvir a rodada 3</button></div>'
+          : '<p class="msg">' + (f.rec ? "Terminando a gravação…" : "A rodada 3 não foi gravada: conte de memória.") + "</p>") +
+        '<div class="tally">' + Object.keys(lab).map(function (k) {
+          return '<button data-act="fl-conta" data-k="' + k + '"><span class="n">' + f.tally[k] + '</span><span class="w">' + lab[k] + "</span></button>";
+        }).join("") + "</div>" +
+        '<button class="link soft" data-act="fl-zerar">Zerar</button></article>';
+      foot = '<footer><button class="primary" data-act="fl-fim">Pronto</button></footer>';
+    } else {
+      var n = f.takes.filter(Boolean).length, temGrav = f.takes[0] || f.takes[2];
+      body = '<section class="end"><div class="eyebrow">Fala ' + esc(f.modo) + " · " + esc(t.tema) + "</div>" +
+        "<h1>Boa! Três rodadas.</h1>" +
+        '<div class="score">' + f.segundos.map(function (s, i) {
+          return '<div class="' + (i === 0 ? "first" : "") + '"><div class="big">' + mmss(s) + '</div><div class="small">rodada ' + (i + 1) + "</div></div>";
+        }).join("") + "</div>" +
+        (f.gravar ? '<p class="left">Rodada 3: <b>' + f.tally.ne + "</b> né · <b>" + f.tally.acho + "</b> acho que · <b>" +
+          f.tally.muito + "</b> muito · <b>" + f.tally.tipo + "</b> tipo</p>" : "") +
+        (temGrav && !f.upload ? '<label class="check"><input type="checkbox" id="fl-enviar"' + (f.enviar ? " checked" : "") +
+          "><span>Mandar as gravações 1 e 3 para o laptop (o Claude conta as muletas e os erros quando você pedir <i>analisa a fala</i>)</span></label>" : "") +
+        (f.upload === "guardando" || f.upload === "enviando" ? '<p class="sent wait"><span class="ok">…</span>Enviando…</p>' : "") +
+        (f.upload === "ok" ? '<p class="sent"><span class="ok">✓</span>' + (n ? "Fala enviada" : "Guardada") + "</p>" : "") +
+        (f.msg ? '<p class="msg err">' + esc(f.msg) + "</p>" : "") + "</section>";
+      foot = '<footer class="stack">' + (!f.upload ? '<button class="primary" data-act="fl-guardar">Guardar</button>'
+        : '<button class="secondary" data-act="fl-sair">Voltar ao início</button>') + "</footer>";
+    }
+    render(bar + '<section class="stage">' + body + (f.msg && f.fase !== "fim" ? '<p class="msg err">' + esc(f.msg) + "</p>" : "") + "</section>" + foot,
+      "session");
+  }
+  function falaAct(act, b) {
+    var f = st.fala;
+    if (!f) return;
+    if (act === "fl-sair") {
+      if (f.fase !== "tema" && f.fase !== "fim" && !confirm("Parar esta fala? As rodadas não são guardadas.")) return;
+      if (f.fase === "fim" && !f.upload && !confirm("Sair sem guardar esta fala?")) return;
+      falaSair();
+    }
+    else if (act === "fl-modo") { f.modo = b.getAttribute("data-m"); renderFala(); }
+    else if (act === "fl-outro") { f.tema = sugerirTema(f.tema && f.tema.id); renderFala(); }
+    else if (act === "fl-gravar") { f.gravar = !f.gravar; renderFala(); }
+    else if (act === "fl-comecar" || act === "fl-proxima") { beep(); falaRodada(); }
+    else if (act === "fl-terminar") falaFimRodada();
+    else if (act === "fl-ouvir") falaPlay(+b.getAttribute("data-r"));
+    else if (act === "fl-conta") { f.tally[b.getAttribute("data-k")]++; renderFala(); }
+    else if (act === "fl-zerar") { f.tally = { ne: 0, acho: 0, muito: 0, tipo: 0 }; renderFala(); }
+    else if (act === "fl-fim") { stopAudio(); f.fase = "fim"; renderFala(); }
+    else if (act === "fl-guardar") {
+      var cb = document.getElementById("fl-enviar");
+      f.enviar = cb ? cb.checked : false;
+      falaGuardar();
+    }
+  }
+
   /* ---------- actions ---------- */
   function start(deck) {
     if (!st.decks.erros || !st.decks.vocab) return;
@@ -634,6 +878,11 @@
     else if (act === "settings") renderSettings();
     else if (act === "setup") renderSetup();
     else if (act.indexOf("sb-") === 0) sombraAct(act, b);
+    else if (act === "fala") { if (st.decks.fala) falaStart(); }
+    else if (act.indexOf("fl-") === 0) falaAct(act, b);
+  });
+  main.addEventListener("change", function (ev) {
+    if (ev.target.id === "fl-enviar" && st.fala) st.fala.enviar = ev.target.checked;
   });
   main.addEventListener("submit", function (ev) {
     ev.preventDefault();

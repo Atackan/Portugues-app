@@ -183,6 +183,31 @@ h1 {
 .chip.on { background: var(--accent-tint); border-color: var(--accent-tint-2); color: var(--accent); font-weight: 600; }
 .chip.rec-on { background: var(--warn); border-color: var(--warn); color: #fff; font-weight: 600; }
 
+/* Fala 4/3/2 */
+.chip.hidden { display: none; }
+.fala-tema { font-family: var(--serif); font-size: 26px; line-height: 1.25; margin-top: 18px; }
+.fala-q { margin: 12px 0 0 20px; color: var(--ink-soft); font-size: 15.5px; line-height: 1.5; display: flex; flex-direction: column; gap: 4px; }
+.fala-modos { margin-top: 22px; }
+.fala-next { margin-top: 16px; font-size: 16px; line-height: 1.5; color: var(--ink); }
+.fala-next b, .card .kind b { font-weight: 600; }
+.clock {
+  font-family: var(--serif); font-size: 76px; line-height: 1; text-align: center; margin-top: 26px;
+  font-variant-numeric: tabular-nums; letter-spacing: .01em;
+}
+.recdot { text-align: center; margin-top: 10px; font-size: 14px; color: var(--ink-faint); }
+.recdot.on { color: var(--warn); font-weight: 600; }
+.fala-run .fala-tema { font-size: 21px; margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--line); }
+.tally { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 20px; }
+.tally button {
+  min-height: 72px; border-radius: 16px; border: 1px solid var(--line); background: var(--paper);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+}
+.tally .n { font-family: var(--serif); font-size: 26px; color: var(--ink); line-height: 1; }
+.tally .w { font-size: 12.5px; color: var(--ink-soft); }
+.tally button:active { transform: scale(.96); background: var(--accent-tint); }
+.check { display: flex; gap: 10px; align-items: flex-start; margin-top: 26px; font-size: 14.5px; color: var(--ink-soft); line-height: 1.45; }
+.check input { width: 20px; height: 20px; margin-top: 1px; accent-color: var(--accent); flex: none; }
+
 /* buttons */
 .primary {
   display: flex; align-items: center; justify-content: center; min-height: 54px; width: 100%;
