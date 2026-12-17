@@ -421,26 +421,41 @@
   function stopAudio() {
     clearTimeout(loopTimer); loopTimer = null;
     try { player.pause(); mine.pause(); } catch (e) { /* nothing playing */ }
-    if (st.sb) st.sb.playing = "";
+    if (st.sb) { st.sb.playing = ""; st.sb.ab = false; }
   }
-  function play(who) {
+  function play(who, rate) {
     var sb = st.sb;
     if (!sb) return;
     stopAudio();
     var el = who === "mine" ? mine : player;
     if (who === "mine" && !sb.recUrl) return;
     if (who === "tutor" && !sb.url) return;
-    el.playbackRate = who === "mine" ? 1 : sb.speed;
+    el.playbackRate = who === "mine" ? 1 : (rate || sb.speed);
     if ("preservesPitch" in el) el.preservesPitch = true;
     el.currentTime = 0;
     sb.playing = who;
     var p = el.play();
-    if (p && p.catch) p.catch(function () { if (st.sb) { st.sb.playing = ""; renderSombra(); } });  // autoplay refused: tap ▶
+    if (p && p.catch) p.catch(function () { if (st.sb) { st.sb.playing = ""; st.sb.ab = false; renderSombra(); } });  // autoplay refused: tap ▶
+    renderSombra();
+  }
+  // A/B: the tutor at 1×, a short pause, then your own take, so you compare melody and rhythm by ear
+  function playAB() {
+    var sb = st.sb;
+    if (!sb || !sb.url || !sb.recUrl) return;
+    play("tutor", 1);
+    sb.ab = true;
     renderSombra();
   }
   function ended(who) {
     var sb = st.sb;
     if (!sb || sb.playing !== who) return;
+    if (sb.ab) {
+      if (who === "tutor") {
+        loopTimer = setTimeout(function () { if (st.sb === sb && sb.ab) { play("mine"); sb.ab = true; renderSombra(); } }, 500);
+        return;
+      }
+      sb.ab = false;
+    }
     if (who === "tutor" && sb.loop && sb.step > 0) {   // repeat after a pause long enough to say it once more
       var pause = Math.max(1200, Math.min(6000, 1000 * (player.duration || 3) / sb.speed));
       loopTimer = setTimeout(function () { if (st.sb === sb && sb.loop) play("tutor"); }, pause);
@@ -478,7 +493,7 @@
         mine.src = sb.recUrl || "";
         sb.recording = false;
         renderSombra();
-        if (sb.recUrl) setTimeout(function () { if (st.sb === sb) play("mine"); }, 150);
+        if (sb.recUrl) setTimeout(function () { if (st.sb === sb) playAB(); }, 150);
       };
       mr.start();
       sb.recording = true; sb.msg = "";
@@ -519,7 +534,7 @@
     var how = [
       "Ouça 1–2×. Depois conte até 3 e repita de memória, em voz alta.",
       "Fale junto com o áudio, 2–3×: mesmo ritmo, mesma melodia.",
-      "Fale junto sem ler. Se quiser, grave-se e compare."
+      "Fale junto sem ler. Depois grave-se sem o áudio: o app toca o tutor e logo você (A/B). Compare a melodia e o ritmo."
     ][sb.step];
     var playing = sb.playing === "tutor";
     var ctl = '<div class="player">' +
@@ -534,7 +549,8 @@
       recBox = '<div class="rec">' + (sb.recording
         ? '<button class="chip rec-on" data-act="sb-rec">● Gravando… toque para parar</button>'
         : '<button class="chip" data-act="sb-rec">🎙 ' + (sb.recUrl ? "Gravar de novo" : "Gravar-me") + "</button>" +
-          (sb.recUrl ? '<button class="chip' + (sb.playing === "mine" ? " on" : "") + '" data-act="sb-mine">&#9654;&#xFE0E; a minha voz</button>' : "")) +
+          (sb.recUrl ? '<button class="chip' + (sb.ab ? " on" : "") + '" data-act="sb-ab">&#9654;&#xFE0E; tutor → eu</button>' +
+            '<button class="chip' + (sb.playing === "mine" && !sb.ab ? " on" : "") + '" data-act="sb-mine">&#9654;&#xFE0E; só eu</button>' : "")) +
         "</div>";
     }
     var body = '<div class="kind">' + (sb.step + 1) + " · " + steps[sb.step] + "</div>" + dots + tags + text + ctl + recBox +
@@ -560,7 +576,8 @@
     else if (act === "sb-loop") { sb.loop = !sb.loop; if (!sb.loop) clearTimeout(loopTimer); renderSombra(); }
     else if (act === "sb-peek") { sb.peek = true; renderSombra(); }
     else if (act === "sb-rec") { if (sb.recording) stopRec(false); else startRec(); }
-    else if (act === "sb-mine") { if (sb.playing === "mine") { stopAudio(); renderSombra(); } else play("mine"); }
+    else if (act === "sb-mine") { if (sb.playing === "mine" && !sb.ab) { stopAudio(); renderSombra(); } else play("mine"); }
+    else if (act === "sb-ab") { if (sb.ab) { stopAudio(); renderSombra(); } else playAB(); }
     else if (act === "sb-next") {
       sb.step = Math.min(2, sb.step + 1); sb.peek = false;
       if (sb.step === 1) play("tutor"); else { stopAudio(); renderSombra(); }
