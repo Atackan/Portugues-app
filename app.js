@@ -389,9 +389,46 @@
   var player = new Audio();             // one element for the whole app: iOS lets it play again once a tap started it
   player.preload = "auto";
   if ("preservesPitch" in player) player.preservesPitch = true;
-  try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) { /* not on this browser */ }
-  var mine = new Audio();               // your own recording
-  var loopTimer = null;
+  function setSession(type) {
+    try { if (navigator.audioSession) navigator.audioSession.type = type; } catch (e) { /* not on this browser */ }
+  }
+  setSession("playback");
+  // Microphone: WebKit rejects getUserMedia (InvalidStateError, which looked like a missing permission) while the
+  // audio session is "playback", so every recorder switches to "play-and-record" first and back to "playback"
+  // when its last stream is stopped. Counted per stream, so a double stop or a track iOS ended itself is fine.
+  var micOpen = 0;
+  function micStart() {
+    setSession("play-and-record");
+    return navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      stream._mic = true; micOpen++;
+      return stream;
+    }, function (err) {
+      if (!micOpen) setSession("playback");
+      throw err;
+    });
+  }
+  function micStop(stream) {
+    if (!stream) return;
+    stream.getTracks().forEach(function (t) { t.stop(); });
+    if (stream._mic) {
+      stream._mic = false;
+      micOpen = Math.max(0, micOpen - 1);
+      if (!micOpen) setSession("playback");
+    }
+  }
+  function micErr(err) { return err && err.name ? " [" + err.name + "]" : ""; }
+  function newRecorder(stream) {        // may throw: callers stop the stream then
+    var type = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].filter(function (t) {
+      return MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t);
+    })[0];
+    return { mr: type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream), type: type };
+  }
+  var mine = new Audio();               // Fala / exercise playback (started by a tap)
+  // Shadowing plays the tutor AND your own take through `player`: iOS only lets an element start without a tap
+  // after a tap has started it once, so the take after the tutor (A/B) must use the same, already unlocked element.
+  var playerSrc = "";
+  function loadPlayer(url) { if (playerSrc !== url) { player.src = url; playerSrc = url; } }
+  var loopTimer = null, abTimer = null;
 
   function sombraReset(next) {
     stopAudio();
@@ -414,12 +451,13 @@
       if (!st.sb || st.sb.id !== id) return;
       if (!blob) { st.sb.msg = "Áudio não encontrado neste iPhone. Toque em Atualizar no início."; renderSombra(); return; }
       st.sb.url = URL.createObjectURL(blob);
-      player.src = st.sb.url;
+      loadPlayer(st.sb.url);
       play("tutor");
     });
   }
   function stopAudio() {
     clearTimeout(loopTimer); loopTimer = null;
+    clearTimeout(abTimer); abTimer = null;
     try { player.pause(); mine.pause(); } catch (e) { /* nothing playing */ }
     if (st.sb) { st.sb.playing = ""; st.sb.ab = false; }
   }
@@ -427,9 +465,10 @@
     var sb = st.sb;
     if (!sb) return;
     stopAudio();
-    var el = who === "mine" ? mine : player;
-    if (who === "mine" && !sb.recUrl) return;
-    if (who === "tutor" && !sb.url) return;
+    var url = who === "mine" ? sb.recUrl : sb.url;
+    if (!url) return;
+    var el = player;
+    loadPlayer(url);
     el.playbackRate = who === "mine" ? 1 : (rate || sb.speed);
     if ("preservesPitch" in el) el.preservesPitch = true;
     el.currentTime = 0;
@@ -451,7 +490,7 @@
     if (!sb || sb.playing !== who) return;
     if (sb.ab) {
       if (who === "tutor") {
-        loopTimer = setTimeout(function () { if (st.sb === sb && sb.ab) { play("mine"); sb.ab = true; renderSombra(); } }, 500);
+        abTimer = setTimeout(function () { if (st.sb === sb && sb.ab) { play("mine"); sb.ab = true; renderSombra(); } }, 500);
         return;
       }
       sb.ab = false;
@@ -464,8 +503,7 @@
     sb.playing = "";
     renderSombra();
   }
-  player.addEventListener("ended", function () { ended("tutor"); });
-  mine.addEventListener("ended", function () { ended("mine"); });
+  player.addEventListener("ended", function () { if (st.sb && st.sb.playing) ended(st.sb.playing); });
 
   // recording: a fresh getUserMedia per take and every track stopped afterwards (iOS home-screen apps lose the
   // microphone otherwise); the take stays in memory only, never saved or sent
@@ -475,38 +513,43 @@
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
       sb.msg = "Gravar não funciona neste navegador."; renderSombra(); return;
     }
+    if (sb.starting || rec) return;     // a second tap while the microphone is still opening
     stopAudio();
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      if (st.sb !== sb) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
-      var type = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].filter(function (t) {
-        return MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t);
-      })[0];
-      var mr = type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream), chunks = [];
+    sb.starting = true;
+    micStart().then(function (stream) {
+      sb.starting = false;
+      if (st.sb !== sb || rec) { micStop(stream); return; }
+      var made, mr, type, chunks = [];
+      try { made = newRecorder(stream); mr = made.mr; type = made.type; } catch (err) {
+        micStop(stream); sb.msg = "Gravar falhou" + micErr(err) + "."; renderSombra(); return;
+      }
       rec = { mr: mr, stream: stream, sb: sb, discard: false };
       mr.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
       mr.onstop = function () {
-        stream.getTracks().forEach(function (t) { t.stop(); });
+        micStop(stream);
         var r = rec; rec = null;
         if (!r || r.discard || st.sb !== sb) return;
         if (sb.recUrl) URL.revokeObjectURL(sb.recUrl);
         sb.recUrl = chunks.length ? URL.createObjectURL(new Blob(chunks, { type: mr.mimeType || type || "audio/mp4" })) : null;
-        mine.src = sb.recUrl || "";
         sb.recording = false;
         renderSombra();
-        if (sb.recUrl) setTimeout(function () { if (st.sb === sb) playAB(); }, 150);
+        if (sb.recUrl) setTimeout(function () { if (st.sb === sb && !sb.recording && !sb.starting && !rec) playAB(); }, 150);
       };
-      mr.start();
+      try { mr.start(); } catch (err) {
+        rec = null; micStop(stream); sb.msg = "Gravar falhou" + micErr(err) + "."; renderSombra(); return;
+      }
       sb.recording = true; sb.msg = "";
       renderSombra();
-    }, function () {
-      sb.msg = "Sem acesso ao microfone. (Ajustes do iPhone → Safari → Microfone, ou permita quando o app pedir.)";
+    }, function (err) {
+      sb.starting = false;
+      sb.msg = "Sem acesso ao microfone" + micErr(err) + ". (Ajustes do iPhone → Safari → Microfone, ou permita quando o app pedir.)";
       renderSombra();
     });
   }
   function stopRec(discard) {
     if (!rec) { if (st.sb) st.sb.recording = false; return; }
     rec.discard = !!discard;
-    try { rec.mr.stop(); } catch (e) { rec.stream.getTracks().forEach(function (t) { t.stop(); }); rec = null; }
+    try { rec.mr.stop(); } catch (e) { micStop(rec.stream); rec = null; }
     if (st.sb) st.sb.recording = false;
   }
 
@@ -572,8 +615,16 @@
     var sb = st.sb;
     if (!sb || st.screen !== "sombra") return;
     if (act === "sb-play") { if (sb.playing === "tutor") { stopAudio(); renderSombra(); } else play("tutor"); }
-    else if (act === "sb-speed") { sb.speed = sb.speed < 1 ? 1 : 0.75; player.playbackRate = sb.speed; renderSombra(); }
-    else if (act === "sb-loop") { sb.loop = !sb.loop; if (!sb.loop) clearTimeout(loopTimer); renderSombra(); }
+    else if (act === "sb-speed") {
+      sb.speed = sb.speed < 1 ? 1 : 0.75;
+      if (sb.playing === "tutor" && !sb.ab) player.playbackRate = sb.speed;   // A/B stays at 1×, your take too
+      renderSombra();
+    }
+    else if (act === "sb-loop") {
+      sb.loop = !sb.loop;
+      if (!sb.loop && loopTimer) { clearTimeout(loopTimer); loopTimer = null; if (sb.playing === "tutor" && player.paused) sb.playing = ""; }
+      renderSombra();
+    }
     else if (act === "sb-peek") { sb.peek = true; renderSombra(); }
     else if (act === "sb-rec") { if (sb.recording) stopRec(false); else startRec(); }
     else if (act === "sb-mine") { if (sb.playing === "mine" && !sb.ab) { stopAudio(); renderSombra(); } else play("mine"); }
@@ -633,32 +684,36 @@
   function falaRec(on) {                 // start or stop the recorder for the current round
     var f = st.fala;
     if (!on) {
-      if (f.rec) { try { f.rec.mr.stop(); } catch (e) { f.rec.stream.getTracks().forEach(function (t) { t.stop(); }); } }
+      if (f.rec) { try { f.rec.mr.stop(); } catch (e) { micStop(f.rec.stream); } }
       return;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
       f.gravar = false; f.msg = "Gravar não funciona neste navegador: só o cronômetro."; return;
     }
     var r = f.r;
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      if (st.fala !== f || f.fase !== "rodada" || f.r !== r) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
-      var type = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].filter(function (t) {
-        return MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t);
-      })[0];
-      var mr = type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream), chunks = [];
+    micStart().then(function (stream) {
+      if (st.fala !== f || f.fase !== "rodada" || f.r !== r) { micStop(stream); return; }
+      var made, mr, type, chunks = [];
+      try { made = newRecorder(stream); mr = made.mr; type = made.type; } catch (err) {
+        micStop(stream); f.gravar = false; f.msg = "Gravar falhou" + micErr(err) + ": esta rodada vai só com o cronômetro.";
+        renderFala(); return;
+      }
       f.rec = { mr: mr, stream: stream };
       mr.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
       mr.onstop = function () {
-        stream.getTracks().forEach(function (t) { t.stop(); });
+        micStop(stream);
         var mime = mr.mimeType || type || "audio/mp4";
         if (chunks.length) f.takes[r] = { blob: new Blob(chunks, { type: mime }), ext: /webm/.test(mime) ? "webm" : "m4a" };
         if (f.rec && f.rec.mr === mr) f.rec = null;
         if (st.screen === "fala") renderFala();
       };
-      mr.start(1000);
+      try { mr.start(1000); } catch (err) {
+        f.rec = null; micStop(stream); f.gravar = false;
+        f.msg = "Gravar falhou" + micErr(err) + ": esta rodada vai só com o cronômetro."; renderFala(); return;
+      }
       renderFala();
-    }, function () {
-      f.gravar = false; f.msg = "Sem acesso ao microfone: esta rodada vai só com o cronômetro.";
+    }, function (err) {
+      f.gravar = false; f.msg = "Sem acesso ao microfone" + micErr(err) + ": esta rodada vai só com o cronômetro.";
       renderFala();
     });
   }
@@ -986,25 +1041,31 @@
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
       e.recBloco = b; e.recMsg = "Gravar não funciona neste navegador."; exRecRender(b); return;
     }
+    if (e.starting || e.rec) return;    // already opening the microphone, or another block is recording
     stopAudio();
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      var type = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].filter(function (t) {
-        return MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t);
-      })[0];
-      var mr = type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream), chunks = [];
+    e.starting = true;
+    micStart().then(function (stream) {
+      e.starting = false;
+      if (st.ex !== e || e.rec) { micStop(stream); return; }   // left the sheet meanwhile
+      var made, mr, type, chunks = [];
+      try { made = newRecorder(stream); mr = made.mr; type = made.type; } catch (err) {
+        micStop(stream); e.recBloco = b; e.recMsg = "Gravar falhou" + micErr(err) + "."; exRecRender(b); return;
+      }
       e.rec = { mr: mr, stream: stream }; e.recBloco = b; e.recMsg = ""; e.t0 = Date.now();
       mr.ondataavailable = function (ev) { if (ev.data && ev.data.size) chunks.push(ev.data); };
       mr.onstop = function () {
-        stream.getTracks().forEach(function (t) { t.stop(); });
+        micStop(stream);
         var mime = mr.mimeType || type || "audio/mp4";
         e.take = chunks.length ? { blob: new Blob(chunks, { type: mime }), ext: /webm/.test(mime) ? "webm" : "m4a",
           secs: Math.round((Date.now() - e.t0) / 1000) } : null;
         e.rec = null;
         exRecRender(b);
       };
-      mr.start(1000);
+      try { mr.start(1000); } catch (err) {
+        e.rec = null; micStop(stream); e.recMsg = "Gravar falhou" + micErr(err) + "."; exRecRender(b); return;
+      }
       exRecRender(b);
-    }, function () { e.recBloco = b; e.recMsg = "Sem acesso ao microfone."; exRecRender(b); });
+    }, function (err) { e.starting = false; e.recBloco = b; e.recMsg = "Sem acesso ao microfone" + micErr(err) + "."; exRecRender(b); });
   }
   function exRecEnviar(b) {
     var e = st.ex, bloco = e.folha.blocos.filter(function (x) { return x.id === b; })[0];
@@ -1027,7 +1088,7 @@
     var e = st.ex;
     clearTimeout(exSaveT);
     clearInterval(swatch.timer); swatch.run = false; swatch.bloco = null; swatch.acc = 0;
-    if (e && e.rec) { try { e.rec.mr.stop(); } catch (x) { e.rec.stream.getTracks().forEach(function (t) { t.stop(); }); } }
+    if (e && e.rec) { try { e.rec.mr.stop(); } catch (x) { micStop(e.rec.stream); } }
     stopAudio();
     var save = e ? S.exPut(e.folha.arquivo, e.loc) : Promise.resolve();
     st.ex = null;
@@ -1047,7 +1108,7 @@
     else if (act === "sw-go") swGo(b.getAttribute("data-b"));
     else if (act === "sw-zero") swZero(b.getAttribute("data-b"));
     else if (act === "exr-start") exRecStart(b.getAttribute("data-b"));
-    else if (act === "exr-stop") { try { e.rec.mr.stop(); } catch (x) { /* already stopped */ } }
+    else if (act === "exr-stop") { if (e.rec) { try { e.rec.mr.stop(); } catch (x) { micStop(e.rec.stream); e.rec = null; exRecRender(b.getAttribute("data-b")); } } }
     else if (act === "exr-ouvir") {
       if (!e.take) return;
       stopAudio();
